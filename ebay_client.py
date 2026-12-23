@@ -215,7 +215,11 @@ class EbayClient:
     ) -> list[dict]:
         """Buy It Now (FIXED_PRICE) newly listed items for instant alerting."""
         filters = ["buyingOptions:{FIXED_PRICE}"]
-        if max_price is not None and max_price > 0:
+        if min_price > 0 and max_price is not None and max_price > 0:
+            filters.append(f"price:[{min_price:.2f}..{max_price:.2f}],priceCurrency:USD")
+        elif min_price > 0:
+            filters.append(f"price:[{min_price:.2f}..],priceCurrency:USD")
+        elif max_price is not None and max_price > 0:
             filters.append(f"price:[..{max_price:.2f}],priceCurrency:USD")
 
         params = {
