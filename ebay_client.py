@@ -206,6 +206,40 @@ class EbayClient:
         summaries = _safe_json(resp, "ebay_search").get("itemSummaries")
         return summaries if isinstance(summaries, list) else []
 
+    def search_fixed_price(
+        self,
+        query: str,
+        category_id: str = "212",
+        max_price: float | None = None,
+        limit: int = 25,
+    ) -> list[dict]:
+        """Buy It Now (FIXED_PRICE) newly listed items for instant alerting."""
+        filters = ["buyingOptions:{FIXED_PRICE}"]
+        if max_price is not None and max_price > 0:
+            filters.append(f"price:[..{max_price:.2f}],priceCurrency:USD")
+
+        params = {
+            "q": query,
+            "filter": ",".join(filters),
+            "sort": "newlyListed",
+            "limit": min(max(limit, 1), 200),
+        }
+        if category_id:
+            params["category_ids"] = str(category_id).strip()
+
+        resp = _request_with_retry(
+            self.session,
+            "GET",
+            f"{BROWSE_BASE}/item_summary/search",
+            label="ebay_bin_search",
+            headers=self._headers(),
+            params=params,
+        )
+        if not resp.ok:
+            raise SafeHttpError("ebay_bin_search", resp.status_code)
+        summaries = _safe_json(resp, "ebay_bin_search").get("itemSummaries")
+        return summaries if isinstance(summaries, list) else []
+
     def get_item(self, item_id: str) -> dict | None:
         """Tier B: fetch a single item by its RESTful ID."""
         encoded_id = quote(str(item_id), safe="")
