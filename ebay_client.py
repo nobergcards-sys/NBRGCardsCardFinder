@@ -20,6 +20,69 @@ class SafeHttpError(Exception):
         super().__init__(f"{op_name}: HTTP {status_code}")
 
 
+def _request_with_retry(
+    method: str,
+    url: str,
+    *,
+    op_name: str = "http_request",
+    params: dict | None = None,
+    headers: dict | None = None,
+    data: dict | None = None,
+    json: dict | None = None,
+    json_body: dict | None = None,
+    max_attempts: int = 2,
+    timeout: int = 15,
+    max_backoff: float = 5.0,
+    session: requests.Session | None = None,
+) -> requests.Response:
+    """Module-level retry helper (compatible with both notifier.py and EbayClient)."""
+    client = session if session is not None else requests
+    payload = json if json is not None else json_body
+    last_status = 0
+
+    for attempt in range(1, max_attempts + 1):
+        resp = client.request(
+            method=method,
+            url=url,
+            params=params,
+            headers=headers,
+            data=data,
+            json=payload,
+            timeout=timeout,
+        )
+        last_status = resp.status_code
+
+        if resp.status_code == 429:
+            retry_after_raw = resp.headers.get("Retry-After", "").strip()
+            snippet = (resp.text or "").replace("\n", " ")[:240]
+            print(
+                f"WARN {op_name} HTTP 429 attempt={attempt}/{max_attempts} "
+                f"retry_after={retry_after_raw or 'none'} body={snippet}"
+            )
+            if attempt >= max_attempts:
+                raise SafeHttpError(op_name, 429)
+
+            try:
+                wait_s = float(retry_after_raw)
+            except ValueError:
+                wait_s = 1.5 * attempt
+            time.sleep(min(max(wait_s, 0.5), max_backoff))
+            continue
+
+        if 500 <= resp.status_code < 600:
+            if attempt >= max_attempts:
+                raise SafeHttpError(op_name, resp.status_code)
+            time.sleep(min(1.5 * attempt, max_backoff))
+            continue
+
+        if resp.status_code >= 400:
+            raise SafeHttpError(op_name, resp.status_code)
+
+        return resp
+
+    raise SafeHttpError(op_name, last_status or 0)
+
+
 def _to_float(val, default: float = 0.0) -> float:
     if val in (None, ""):
         return default
@@ -130,48 +193,19 @@ class EbayClient:
         timeout: int = 15,
         max_backoff: float = 5.0,
     ) -> requests.Response:
-        last_status = 0
-        for attempt in range(1, max_attempts + 1):
-            resp = self.session.request(
-                method=method,
-                url=url,
-                params=params,
-                headers=headers,
-                data=data,
-                json=json_body,
-                timeout=timeout,
-            )
-            last_status = resp.status_code
-
-            if resp.status_code == 429:
-                retry_after_raw = resp.headers.get("Retry-After", "").strip()
-                snippet = (resp.text or "").replace("\n", " ")[:240]
-                print(
-                    f"WARN {op_name} HTTP 429 attempt={attempt}/{max_attempts} "
-                    f"retry_after={retry_after_raw or 'none'} body={snippet}"
-                )
-                if attempt >= max_attempts:
-                    raise SafeHttpError(op_name, 429)
-
-                try:
-                    wait_s = float(retry_after_raw)
-                except ValueError:
-                    wait_s = 1.5 * attempt
-                time.sleep(min(max(wait_s, 0.5), max_backoff))
-                continue
-
-            if 500 <= resp.status_code < 600:
-                if attempt >= max_attempts:
-                    raise SafeHttpError(op_name, resp.status_code)
-                time.sleep(min(1.5 * attempt, max_backoff))
-                continue
-
-            if resp.status_code >= 400:
-                raise SafeHttpError(op_name, resp.status_code)
-
-            return resp
-
-        raise SafeHttpError(op_name, last_status or 0)
+        return _request_with_retry(
+            method,
+            url,
+            op_name=op_name,
+            params=params,
+            headers=headers,
+            data=data,
+            json_body=json_body,
+            max_attempts=max_attempts,
+            timeout=timeout,
+            max_backoff=max_backoff,
+            session=self.session,
+        )
 
     def search_auctions_ending_soon(
         self,
