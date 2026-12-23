@@ -168,6 +168,7 @@ def run(step_box: dict) -> int:
 
     counters = {
         "tier_a_ran": False,
+        "tier_a_aborted_429": False,
         "rows_checked": 0,
         "rows_skipped_unfiltered": 0,
         "rows_bad_tax": 0,
@@ -204,8 +205,13 @@ def run(step_box: dict) -> int:
         if tier_a_due:
             counters["tier_a_ran"] = True
             tier_a_row_errors = 0
+            tier_a_429s = 0
+            tier_a_aborted_429 = False
 
             for idx, row in state.watchlist:
+                if tier_a_aborted_429:
+                    break
+
                 step_box["step"] = f"tier_a_row_{idx}"
                 query = row.get("query", "").strip()
                 max_buy = safe_float(row.get("max_buy"), 0.0)
@@ -257,6 +263,13 @@ def run(step_box: dict) -> int:
                     counters["errors"] += 1
                     tier_a_row_errors += 1
                     print(f"WARN row#{idx} {exc}")
+                    if exc.status_code == 429:
+                        tier_a_429s += 1
+                        if tier_a_429s >= 2:
+                            tier_a_aborted_429 = True
+                            counters["tier_a_aborted_429"] = True
+                            time.sleep(3.0)
+                            break
                     items = []
 
                 for item in items:
@@ -351,7 +364,15 @@ def run(step_box: dict) -> int:
                         )
                     except SafeHttpError as exc:
                         counters["errors"] += 1
+                        tier_a_row_errors += 1
                         print(f"WARN bin row#{idx} {exc}")
+                        if exc.status_code == 429:
+                            tier_a_429s += 1
+                            if tier_a_429s >= 2:
+                                tier_a_aborted_429 = True
+                                counters["tier_a_aborted_429"] = True
+                                time.sleep(3.0)
+                                break
                         bin_items = []
 
                     for item in bin_items:
@@ -483,7 +504,9 @@ def run(step_box: dict) -> int:
             state.set_meta("daily_rows_checked", str(prev_rows + counters["rows_checked"]))
             state.set_meta("daily_candidates_found", str(prev_cand + counters["added"] + counters["bin_alerted"]))
 
-            if counters["rows_checked"] == 0 or tier_a_row_errors < counters["rows_checked"]:
+            if not tier_a_aborted_429 and (
+                counters["rows_checked"] == 0 or tier_a_row_errors < counters["rows_checked"]
+            ):
                 state.set_meta("last_tier_a", now.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
         # --- TIER B: Two-Stage Final-Stretch Check (Auctions) ---
@@ -676,6 +699,7 @@ def run(step_box: dict) -> int:
 
     print(
         f"Run OK | dry_run={dry_run} tier_a={counters['tier_a_ran']} "
+        f"abort_429={counters['tier_a_aborted_429']} "
         f"rows={counters['rows_checked']} skip_unfilt={counters['rows_skipped_unfiltered']} "
         f"bad_tax={counters['rows_bad_tax']} bad_re={counters['rows_bad_regex']} "
         f"added={counters['added']} a_over={counters['a_over_max']} "
