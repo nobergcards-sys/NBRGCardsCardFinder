@@ -22,6 +22,13 @@ def env_int(name: str, default: int) -> int:
     return safe_int(os.environ.get(name), default)
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
 def safe_float(val, default: float = 0.0) -> float:
     if val in (None, ""):
         return default
@@ -54,9 +61,33 @@ def parse_tax_rate(val) -> float | None:
 
 
 def seen_expiry_for(end_dt: datetime | None, now: datetime) -> str:
-    """Expire Seen_Items 1 day after auction end (fallback: 2 days from now)."""
+    """Expire Seen_Items 1 day after listing/auction end (fallback: 2 days from now)."""
     base = end_dt if end_dt else (now + timedelta(days=1))
     return (base + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extract_unit_price(item: dict) -> float:
+    """Extract current bid or BIN price from an eBay Browse API item."""
+    for key in ("price", "currentBidPrice"):
+        obj = item.get(key)
+        if isinstance(obj, dict) and obj.get("value") is not None:
+            val = safe_float(obj.get("value"), -1.0)
+            if val >= 0:
+                return val
+    return -1.0
+
+
+def fetch_bin_items(ebay: EbayClient, query: str, category_id: str, max_buy: float, limit: int) -> list[dict]:
+    """Call EbayClient BIN search if available; otherwise return empty list safely."""
+    for method_name in ("search_fixed_price", "search_bin_newly_listed", "search_buy_it_now"):
+        fn = getattr(ebay, method_name, None)
+        if callable(fn):
+            try:
+                res = fn(query=query, category_id=category_id, max_price=max_buy, limit=limit)
+            except TypeError:
+                res = fn(query, category_id, max_buy)
+            return res if isinstance(res, list) else []
+    return []
 
 
 def run(step_box: dict) -> int:
@@ -79,10 +110,14 @@ def run(step_box: dict) -> int:
     win2_min = env_int("ALERT_WINDOW_2_MINUTES", 10)
     cheap_floor = env_float("CHEAP_FLOOR_RATIO", 0.30)
     ship_fallback = env_float("SHIPPING_FALLBACK", 5.0)
-    tax_on_shipping = os.environ.get("TAX_ON_SHIPPING", "true").lower() == "true"
+    tax_on_shipping = env_bool("TAX_ON_SHIPPING", True)
     heartbeat_hour_et = env_int("HEARTBEAT_HOUR_ET", 8)
-    force_tier_a = os.environ.get("FORCE_TIER_A", "false").lower() == "true"
-    dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+    force_tier_a = env_bool("FORCE_TIER_A", False)
+    dry_run = env_bool("DRY_RUN", False)
+
+    enable_bin = env_bool("ENABLE_BIN", True)
+    bin_limit_per_row = env_int("BIN_LIMIT_PER_ROW", 25)
+    bin_max_rows_per_run = env_int("BIN_MAX_ROWS_PER_RUN", 75)
 
     step_box["step"] = "sheets_load"
     state = SheetsState(sheet_id, sa_json)
@@ -100,6 +135,9 @@ def run(step_box: dict) -> int:
         "added": 0,
         "a_over_max": 0,
         "missing_end_date": 0,
+        "bin_rows": 0,
+        "bin_alerted": 0,
+        "bin_over_max": 0,
         "ai_calls": 0,
         "ai_rejected": 0,
         "ai_errors": 0,
@@ -114,7 +152,7 @@ def run(step_box: dict) -> int:
 
     in_error = False
     try:
-        # --- TIER A: Discovery Sweep ---
+        # --- TIER A: Discovery Sweep (Auctions -> Shortlist; BIN -> Direct Alert) ---
         step_box["step"] = "tier_a"
         last_tier_a = parse_iso(state.meta.get("last_tier_a", ""))
         tier_a_due = force_tier_a or not last_tier_a or (now - last_tier_a) >= timedelta(minutes=tier_a_interval)
@@ -157,6 +195,7 @@ def run(step_box: dict) -> int:
                 ai_tag = criteria_hash(ai_criteria) if ai_criteria else ""
                 category_id = row.get("category_id", "").strip() or "212"
 
+                # 1) Auctions ending soon -> Shortlist (Tier B)
                 try:
                     items = ebay.search_auctions_ending_soon(
                         query=query,
@@ -167,7 +206,7 @@ def run(step_box: dict) -> int:
                     counters["errors"] += 1
                     tier_a_row_errors += 1
                     print(f"WARN row#{idx} {exc}")
-                    continue
+                    items = []
 
                 for item in items:
                     item_id = ""
@@ -186,13 +225,10 @@ def run(step_box: dict) -> int:
                         if end_dt <= now:
                             continue
 
-                        # Skip immediately if current bid already exceeds max_buy
-                        bid_obj = item.get("currentBidPrice") or item.get("price")
-                        if isinstance(bid_obj, dict) and bid_obj.get("value") is not None:
-                            cur_bid = safe_float(bid_obj.get("value"), -1.0)
-                            if cur_bid > max_buy:
-                                counters["a_over_max"] += 1
-                                continue
+                        cur_bid = extract_unit_price(item)
+                        if cur_bid >= 0 and cur_bid > max_buy:
+                            counters["a_over_max"] += 1
+                            continue
 
                         title = str(item.get("title") or "")
                         if default_excl_re and default_excl_re.search(title):
@@ -250,16 +286,145 @@ def run(step_box: dict) -> int:
                             state.mark_seen(item_id, "bad_item", seen_expiry_for(None, now))
                         continue
 
+                # 2) Buy It Now (FIXED_PRICE) -> Instant alert & mark seen (skip Shortlist)
+                if enable_bin and counters["bin_rows"] < bin_max_rows_per_run:
+                    counters["bin_rows"] += 1
+                    try:
+                        bin_items = fetch_bin_items(
+                            ebay=ebay,
+                            query=query,
+                            category_id=category_id,
+                            max_buy=max_buy,
+                            limit=bin_limit_per_row,
+                        )
+                    except SafeHttpError as exc:
+                        counters["errors"] += 1
+                        print(f"WARN bin row#{idx} {exc}")
+                        bin_items = []
+
+                    for item in bin_items:
+                        item_id = ""
+                        try:
+                            if not isinstance(item, dict):
+                                continue
+                            item_id = str(item.get("itemId", "")).strip()
+                            if not item_id or item_id in state.seen:
+                                continue
+
+                            end_raw = str(item.get("itemEndDate") or "").strip()
+                            end_dt = parse_iso(end_raw)
+                            exp_iso = seen_expiry_for(end_dt, now)
+
+                            price = extract_unit_price(item)
+                            if price < 0:
+                                continue
+
+                            title = str(item.get("title") or "")
+                            if default_excl_re and default_excl_re.search(title):
+                                continue
+                            if row_excl_re and row_excl_re.search(title):
+                                continue
+
+                            ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
+                            matched, reason, used_ai = matches_watchlist_row(
+                                title=title,
+                                required_tokens=req_tokens,
+                                compiled_regex=compiled_regex,
+                                ai_criteria=ai_criteria,
+                                gemini_api_key=gemini_key,
+                                gemini_model=gemini_model,
+                                allow_gemini=counters["ai_calls"] < max_gemini,
+                                skip_gemini_cached=bool(ai_seen_key and ai_seen_key in state.seen),
+                            )
+                            if used_ai:
+                                counters["ai_calls"] += 1
+
+                            if not matched:
+                                if reason == "ai_rejected" and ai_seen_key:
+                                    state.mark_seen(ai_seen_key, "rejected", exp_iso)
+                                    counters["ai_rejected"] += 1
+                                elif reason == "ai_error" and ai_seen_key:
+                                    state.mark_seen(ai_seen_key, "ai_error", exp_iso)
+                                    counters["ai_errors"] += 1
+                                elif reason == "ai_capped":
+                                    counters["ai_capped"] += 1
+                                continue
+
+                            shipping, is_est_ship = extract_shipping(item, fallback=ship_fallback)
+                            taxable_base = (price + shipping) if tax_on_shipping else price
+                            tax = round(taxable_base * tax_rate, 2)
+                            total = round(price + shipping + tax, 2)
+
+                            if total > max_buy:
+                                counters["bin_over_max"] += 1
+                                continue
+
+                            flags: list[str] = ["BIN"]
+                            if total < (max_buy * cheap_floor):
+                                flags.append("Suspiciously cheap — verify listing")
+                            flag = " | ".join(flags)
+
+                            item_url = str(item.get("itemWebUrl") or "")
+                            img_obj = item.get("image")
+                            image_url = str(img_obj.get("imageUrl") if isinstance(img_obj, dict) else "")
+
+                            if dry_run:
+                                state.buffer_dry_run(
+                                    [
+                                        now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                        "BIN",
+                                        end_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if end_dt else "",
+                                        title,
+                                        price,
+                                        shipping,
+                                        "yes" if is_est_ship else "no",
+                                        tax,
+                                        total,
+                                        max_buy,
+                                        flag,
+                                        item_url,
+                                    ]
+                                )
+                            else:
+                                send_deal_alert(
+                                    webhook_url=webhook_url,
+                                    title=f"[BIN] {title}",
+                                    item_url=item_url,
+                                    image_url=image_url,
+                                    next_bid=price,
+                                    shipping=shipping,
+                                    is_est_ship=is_est_ship,
+                                    tax=tax,
+                                    total=total,
+                                    max_buy=max_buy,
+                                    end_dt=end_dt or (now + timedelta(days=7)),
+                                    bid_count=0,
+                                    stage=0,
+                                    flag=flag,
+                                )
+
+                            state.mark_seen(item_id, "bin_dry_run" if dry_run else "bin_alerted", exp_iso)
+                            counters["bin_alerted"] += 1
+                        except SafeHttpError as exc:
+                            counters["errors"] += 1
+                            print(f"WARN bin_alert {exc}")
+                            continue
+                        except Exception as exc:
+                            counters["bad_items"] += 1
+                            print(f"WARN bin_item {type(exc).__name__}")
+                            if item_id:
+                                state.mark_seen(item_id, "bad_item", seen_expiry_for(None, now))
+                            continue
+
             prev_rows = safe_int(state.meta.get("daily_rows_checked"), 0)
             prev_cand = safe_int(state.meta.get("daily_candidates_found"), 0)
             state.set_meta("daily_rows_checked", str(prev_rows + counters["rows_checked"]))
-            state.set_meta("daily_candidates_found", str(prev_cand + counters["added"]))
+            state.set_meta("daily_candidates_found", str(prev_cand + counters["added"] + counters["bin_alerted"]))
 
-            # Only advance last_tier_a if not every single row failed
             if counters["rows_checked"] == 0 or tier_a_row_errors < counters["rows_checked"]:
                 state.set_meta("last_tier_a", now.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
-        # --- TIER B: Two-Stage Final-Stretch Check ---
+        # --- TIER B: Two-Stage Final-Stretch Check (Auctions) ---
         step_box["step"] = "tier_b"
         cutoff_1 = now + timedelta(minutes=win1_min)
         cutoff_2 = now + timedelta(minutes=win2_min)
@@ -308,12 +473,7 @@ def run(step_box: dict) -> int:
                 if isinstance(min_bid_obj, dict) and min_bid_obj.get("value") is not None:
                     next_bid = safe_float(min_bid_obj.get("value"), -1.0)
                 else:
-                    bid_obj = item.get("currentBidPrice") or item.get("price")
-                    current_bid = (
-                        safe_float(bid_obj.get("value"), -1.0)
-                        if isinstance(bid_obj, dict)
-                        else -1.0
-                    )
+                    current_bid = extract_unit_price(item)
                     next_bid = next_bid_amount(current_bid, bid_count) if current_bid >= 0 else -1.0
 
                 if next_bid < 0:
@@ -447,6 +607,8 @@ def run(step_box: dict) -> int:
         f"bad_tax={counters['rows_bad_tax']} bad_re={counters['rows_bad_regex']} "
         f"added={counters['added']} a_over={counters['a_over_max']} "
         f"missing_end={counters['missing_end_date']} | "
+        f"bin_rows={counters['bin_rows']} bin_ok={counters['bin_alerted']} "
+        f"bin_over={counters['bin_over_max']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
         f"err={counters['ai_errors']} cap={counters['ai_capped']} | "
         f"tier_b chk={counters['b_checked']} s1={counters['b_alerted_s1']} "
