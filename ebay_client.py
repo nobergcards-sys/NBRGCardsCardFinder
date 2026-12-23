@@ -20,32 +20,59 @@ class SafeHttpError(Exception):
 
 
 def _request_with_retry(
-    session: requests.Session,
+    self,
     method: str,
     url: str,
-    label: str,
-    max_attempts: int = 3,
-    timeout: int = 20,
-    **kwargs,
+    *,
+    op_name: str = "ebay_api",
+    params: dict | None = None,
+    headers: dict | None = None,
+    json_body: dict | None = None,
+    max_attempts: int = 2,
+    timeout: int = 15,
+    max_backoff: float = 5.0,
 ) -> requests.Response:
+    last_status = 0
     for attempt in range(1, max_attempts + 1):
-        try:
-            resp = session.request(method, url, timeout=timeout, **kwargs)
-        except requests.RequestException as exc:
-            if attempt == max_attempts:
-                raise SafeHttpError(f"{label} ({type(exc).__name__})") from None
-            time.sleep(2 ** (attempt - 1))
-            continue
+        resp = self.session.request(
+            method=method,
+            url=url,
+            params=params,
+            headers=headers,
+            json=json_body,
+            timeout=timeout,
+        )
+        last_status = resp.status_code
 
-        if resp.status_code in RETRYABLE_STATUS and attempt < max_attempts:
-            retry_after = resp.headers.get("Retry-After")
+        if resp.status_code == 429:
+            retry_after_raw = resp.headers.get("Retry-After", "").strip()
+            snippet = (resp.text or "").replace("\n", " ")[:240]
+            print(
+                f"WARN {op_name} HTTP 429 attempt={attempt}/{max_attempts} "
+                f"retry_after={retry_after_raw or 'none'} body={snippet}"
+            )
+            if attempt >= max_attempts:
+                raise SafeHttpError(op_name, 429)
+
             try:
-                delay = min(max(float(retry_after), 0.5), 15.0) if retry_after else 2 ** (attempt - 1)
+                wait_s = float(retry_after_raw)
             except ValueError:
-                delay = 2 ** (attempt - 1)
-            time.sleep(delay)
+                wait_s = 1.5 * attempt
+            time.sleep(min(max(wait_s, 0.5), max_backoff))
             continue
 
+        if 500 <= resp.status_code < 600:
+            if attempt >= max_attempts:
+                raise SafeHttpError(op_name, resp.status_code)
+            time.sleep(min(1.5 * attempt, max_backoff))
+            continue
+
+        if resp.status_code >= 400:
+            raise SafeHttpError(op_name, resp.status_code)
+
+        return resp
+
+    raise SafeHttpError(op_name, last_status or 0)
         return resp
 
     raise SafeHttpError(f"{label} (exhausted retries)")
