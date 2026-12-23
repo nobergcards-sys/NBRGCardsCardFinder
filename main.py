@@ -13,6 +13,19 @@ from sheets_state import SheetsState, parse_iso, safe_int
 ET = ZoneInfo("America/New_York")
 NOTIFIED_MARKER = "/tmp/notified_failure"
 
+BIN_HIT_PATTERN = re.compile(
+    r"(?:"
+    r"/\s*\d{1,4}\b"
+    r"|#\s*d\b|\bnumbered\b|\bserial(?:ed)?\b"
+    r"|\bauto(?:graph|s)?\b|\bsigned\b|\bon[- ]?card\b|\brpa\b"
+    r"|\bssp\b|\bsp\b|\bshort\s*print\b|\bimage\s*variation\b|\bphoto\s*variation\b"
+    r"|\bcase\s*hit\b|\bpatch\b|\brelic\b|\bmemorabilia\b|\bjersey\b"
+    r"|\b1/1\b|\bone\s+of\s+one\b|\bprinting\s*plate\b|\bsuperfractor\b"
+    r"|\bdowntown\b|\bkaboom\b|\bcolor\s*blast\b|\bstained\s*glass\b|\bmanga\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
 
 def env_float(name: str, default: float) -> float:
     return safe_float(os.environ.get(name), default)
@@ -118,6 +131,8 @@ def run(step_box: dict) -> int:
     enable_bin = env_bool("ENABLE_BIN", True)
     bin_limit_per_row = env_int("BIN_LIMIT_PER_ROW", 25)
     bin_max_rows_per_run = env_int("BIN_MAX_ROWS_PER_RUN", 75)
+    bin_min_price = env_float("BIN_MIN_PRICE", 3.50)
+    bin_require_hit = env_bool("BIN_REQUIRE_HIT", True)
 
     step_box["step"] = "sheets_load"
     state = SheetsState(sheet_id, sa_json)
@@ -138,6 +153,8 @@ def run(step_box: dict) -> int:
         "bin_rows": 0,
         "bin_alerted": 0,
         "bin_over_max": 0,
+        "bin_too_cheap": 0,
+        "bin_no_hit": 0,
         "ai_calls": 0,
         "ai_rejected": 0,
         "ai_errors": 0,
@@ -323,6 +340,16 @@ def run(step_box: dict) -> int:
                             if default_excl_re and default_excl_re.search(title):
                                 continue
                             if row_excl_re and row_excl_re.search(title):
+                                continue
+
+                            if bin_min_price > 0 and price < bin_min_price:
+                                counters["bin_too_cheap"] += 1
+                                state.mark_seen(item_id, "bin_low_end", exp_iso)
+                                continue
+
+                            if bin_require_hit and not BIN_HIT_PATTERN.search(title):
+                                counters["bin_no_hit"] += 1
+                                state.mark_seen(item_id, "bin_no_hit", exp_iso)
                                 continue
 
                             ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
@@ -608,7 +635,8 @@ def run(step_box: dict) -> int:
         f"added={counters['added']} a_over={counters['a_over_max']} "
         f"missing_end={counters['missing_end_date']} | "
         f"bin_rows={counters['bin_rows']} bin_ok={counters['bin_alerted']} "
-        f"bin_over={counters['bin_over_max']} | "
+        f"bin_over={counters['bin_over_max']} bin_low={counters['bin_too_cheap']} "
+        f"bin_nohit={counters['bin_no_hit']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
         f"err={counters['ai_errors']} cap={counters['ai_capped']} | "
         f"tier_b chk={counters['b_checked']} s1={counters['b_alerted_s1']} "
