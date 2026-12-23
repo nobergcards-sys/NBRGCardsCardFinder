@@ -178,15 +178,28 @@ class EbayClient:
         category_id: str = "212",
         window_minutes: int = 90,
         limit: int = 200,
+        min_price: float = 0.0,
+        max_price: float | None = None,
     ) -> list[dict]:
         """Tier A: auctions ending between now+1m and now+window_minutes."""
         now = datetime.now(timezone.utc)
         start_iso = (now + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         end_iso = (now + timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
+        filters = [
+            "buyingOptions:{AUCTION}",
+            f"itemEndDate:[{start_iso}..{end_iso}]",
+        ]
+        if min_price > 0 and max_price is not None and max_price > 0:
+            filters.append(f"price:[{min_price:.2f}..{max_price:.2f}],priceCurrency:USD")
+        elif min_price > 0:
+            filters.append(f"price:[{min_price:.2f}..],priceCurrency:USD")
+        elif max_price is not None and max_price > 0:
+            filters.append(f"price:[..{max_price:.2f}],priceCurrency:USD")
+
         params = {
             "q": query,
-            "filter": f"buyingOptions:{{AUCTION}},itemEndDate:[{start_iso}..{end_iso}]",
+            "filter": ",".join(filters),
             "sort": "endingSoonest",
             "limit": min(max(limit, 1), 200),
         }
