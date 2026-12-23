@@ -2,97 +2,51 @@ import base64
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+
 import requests
 
-OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
-BROWSE_BASE = "https://api.ebay.com/buy/browse/v1"
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+OAUTH_TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
+BROWSE_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+BROWSE_ITEM_URL = "https://api.ebay.com/buy/browse/v1/item/{item_id}"
+BROWSE_SCOPE = "https://api.ebay.com/oauth/api_scope"
 
 
 class SafeHttpError(Exception):
-    """Error carrying only a status code or class name — never URLs or secrets."""
+    """HTTP error carrying only operation name and status code (no secrets/URLs)."""
 
-    def __init__(self, label: str, status_code: int | None = None):
-        self.label = label
+    def __init__(self, op_name: str, status_code: int):
+        self.op_name = op_name
         self.status_code = status_code
-        msg = f"{label}: HTTP {status_code}" if status_code else label
-        super().__init__(msg)
+        super().__init__(f"{op_name}: HTTP {status_code}")
 
 
-def _request_with_retry(
-    self,
-    method: str,
-    url: str,
-    *,
-    op_name: str = "ebay_api",
-    params: dict | None = None,
-    headers: dict | None = None,
-    json_body: dict | None = None,
-    max_attempts: int = 2,
-    timeout: int = 15,
-    max_backoff: float = 5.0,
-) -> requests.Response:
-    last_status = 0
-    for attempt in range(1, max_attempts + 1):
-        resp = self.session.request(
-            method=method,
-            url=url,
-            params=params,
-            headers=headers,
-            json=json_body,
-            timeout=timeout,
-        )
-        last_status = resp.status_code
-
-        if resp.status_code == 429:
-            retry_after_raw = resp.headers.get("Retry-After", "").strip()
-            snippet = (resp.text or "").replace("\n", " ")[:240]
-            print(
-                f"WARN {op_name} HTTP 429 attempt={attempt}/{max_attempts} "
-                f"retry_after={retry_after_raw or 'none'} body={snippet}"
-            )
-            if attempt >= max_attempts:
-                raise SafeHttpError(op_name, 429)
-
-            try:
-                wait_s = float(retry_after_raw)
-            except ValueError:
-                wait_s = 1.5 * attempt
-            time.sleep(min(max(wait_s, 0.5), max_backoff))
-            continue
-
-        if 500 <= resp.status_code < 600:
-            if attempt >= max_attempts:
-                raise SafeHttpError(op_name, resp.status_code)
-            time.sleep(min(1.5 * attempt, max_backoff))
-            continue
-
-        if resp.status_code >= 400:
-            raise SafeHttpError(op_name, resp.status_code)
-
-        return resp
-
-    raise SafeHttpError(op_name, last_status or 0)
-        return resp
-
-    raise SafeHttpError(f"{label} (exhausted retries)")
-
-
-def _safe_json(resp: requests.Response, label: str) -> dict:
+def _to_float(val, default: float = 0.0) -> float:
+    if val in (None, ""):
+        return default
     try:
-        data = resp.json()
+        return float(str(val).replace("$", "").replace(",", "").strip())
     except ValueError:
-        raise SafeHttpError(f"{label}_bad_json", resp.status_code) from None
-    if not isinstance(data, dict):
-        raise SafeHttpError(f"{label}_bad_json", resp.status_code)
-    return data
+        return default
 
 
-def next_bid_amount(current_bid: float, bid_count: int) -> float:
-    """Fallback eBay US proxy bid increment table."""
+def extract_shipping(item: dict, fallback: float = 5.0) -> tuple[float, bool]:
+    """Return (shipping_cost, is_estimated) from a Browse API item."""
+    options = item.get("shippingOptions")
+    if isinstance(options, list) and options:
+        first = options[0]
+        if isinstance(first, dict):
+            cost_obj = first.get("shippingCost")
+            if isinstance(cost_obj, dict) and cost_obj.get("value") is not None:
+                return max(_to_float(cost_obj.get("value"), fallback), 0.0), False
+            if str(first.get("shippingCostType") or "").upper() == "FIXED":
+                return 0.0, False
+    return float(fallback), True
+
+
+def next_bid_amount(current_bid: float, bid_count: int = 0) -> float:
+    """Approximate eBay's next minimum bid increment from the current bid."""
     if bid_count <= 0:
-        return round(current_bid, 2)
-
+        return round(max(current_bid, 0.0), 2)
     if current_bid < 1.00:
         inc = 0.05
     elif current_bid < 5.00:
@@ -113,190 +67,194 @@ def next_bid_amount(current_bid: float, bid_count: int) -> float:
         inc = 50.00
     else:
         inc = 100.00
-
     return round(current_bid + inc, 2)
 
 
-def _is_pickup_option(opt: dict) -> bool:
-    for field in ("type", "shippingCostType", "shippingServiceCode", "shippingCarrierCode"):
-        val = str(opt.get(field) or "").lower()
-        if "pickup" in val:
-            return True
-    return False
-
-
-def extract_shipping(item: dict, fallback: float = 5.0) -> tuple[float, bool]:
-    """Return (cheapest_non_pickup_shipping_cost, is_estimated)."""
-    costs: list[float] = []
-    for opt in item.get("shippingOptions") or []:
-        if not isinstance(opt, dict) or _is_pickup_option(opt):
-            continue
-        cost_obj = opt.get("shippingCost")
-        if isinstance(cost_obj, dict) and cost_obj.get("value") is not None:
-            try:
-                costs.append(float(cost_obj["value"]))
-            except (TypeError, ValueError):
-                pass
-    if costs:
-        return min(costs), False
-    return fallback, True
-
-
 class EbayClient:
-    def __init__(
-        self,
-        client_id: str,
-        client_secret: str,
-        zip_code: str,
-        marketplace: str = "EBAY_US",
-    ):
+    def __init__(self, client_id: str, client_secret: str, zip_code: str = ""):
         self.client_id = client_id
         self.client_secret = client_secret
-        self.zip_code = zip_code.strip()
-        self.marketplace = marketplace
+        self.zip_code = (zip_code or "").strip()
         self.session = requests.Session()
-        self._token: str | None = None
+        self._access_token: str = ""
+        self._token_expires_at: float = 0.0
 
-    def _ensure_token(self) -> str:
-        """Fetch OAuth token lazily on first API call; never persisted."""
-        if self._token:
-            return self._token
+    def _get_token(self) -> str:
+        now = time.monotonic()
+        if self._access_token and now < self._token_expires_at - 60:
+            return self._access_token
 
         raw = f"{self.client_id}:{self.client_secret}".encode("utf-8")
-        encoded = base64.b64encode(raw).decode("utf-8")
-        resp = _request_with_retry(
-            self.session,
-            "POST",
-            OAUTH_URL,
-            label="ebay_oauth",
-            timeout=15,
-            headers={
-                "Authorization": f"Basic {encoded}",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={
-                "grant_type": "client_credentials",
-                "scope": "https://api.ebay.com/oauth/api_scope",
-            },
-        )
-        if not resp.ok:
-            raise SafeHttpError("ebay_oauth", resp.status_code)
-        data = _safe_json(resp, "ebay_oauth")
-        token = data.get("access_token")
-        if not token:
-            raise SafeHttpError("ebay_oauth_no_token", resp.status_code)
-        self._token = str(token)
-        return self._token
-
-    def _headers(self) -> dict:
+        basic = base64.b64encode(raw).decode("ascii")
         headers = {
-            "Authorization": f"Bearer {self._ensure_token()}",
-            "X-EBAY-C-MARKETPLACE-ID": self.marketplace,
-            "Accept": "application/json",
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        data = {
+            "grant_type": "client_credentials",
+            "scope": BROWSE_SCOPE,
+        }
+        resp = self._request_with_retry(
+            "POST",
+            OAUTH_TOKEN_URL,
+            op_name="ebay_oauth",
+            headers=headers,
+            data=data,
+        )
+        payload = resp.json()
+        self._access_token = payload.get("access_token", "")
+        expires_in = int(payload.get("expires_in", 7200))
+        self._token_expires_at = now + expires_in
+        return self._access_token
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self._get_token()}",
+            "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
         }
         if self.zip_code:
-            ctx = f"contextualLocation=country%3DUS%2Czip%3D{quote(self.zip_code, safe='')}"
-            headers["X-EBAY-C-ENDUSERCTX"] = ctx
+            headers["X-EBAY-C-ENDUSERCTX"] = f"contextualLocation=country=US,zip={self.zip_code}"
         return headers
+
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        op_name: str = "ebay_api",
+        params: dict | None = None,
+        headers: dict | None = None,
+        data: dict | None = None,
+        json_body: dict | None = None,
+        max_attempts: int = 2,
+        timeout: int = 15,
+        max_backoff: float = 5.0,
+    ) -> requests.Response:
+        last_status = 0
+        for attempt in range(1, max_attempts + 1):
+            resp = self.session.request(
+                method=method,
+                url=url,
+                params=params,
+                headers=headers,
+                data=data,
+                json=json_body,
+                timeout=timeout,
+            )
+            last_status = resp.status_code
+
+            if resp.status_code == 429:
+                retry_after_raw = resp.headers.get("Retry-After", "").strip()
+                snippet = (resp.text or "").replace("\n", " ")[:240]
+                print(
+                    f"WARN {op_name} HTTP 429 attempt={attempt}/{max_attempts} "
+                    f"retry_after={retry_after_raw or 'none'} body={snippet}"
+                )
+                if attempt >= max_attempts:
+                    raise SafeHttpError(op_name, 429)
+
+                try:
+                    wait_s = float(retry_after_raw)
+                except ValueError:
+                    wait_s = 1.5 * attempt
+                time.sleep(min(max(wait_s, 0.5), max_backoff))
+                continue
+
+            if 500 <= resp.status_code < 600:
+                if attempt >= max_attempts:
+                    raise SafeHttpError(op_name, resp.status_code)
+                time.sleep(min(1.5 * attempt, max_backoff))
+                continue
+
+            if resp.status_code >= 400:
+                raise SafeHttpError(op_name, resp.status_code)
+
+            return resp
+
+        raise SafeHttpError(op_name, last_status or 0)
 
     def search_auctions_ending_soon(
         self,
         query: str,
         category_id: str = "212",
         window_minutes: int = 90,
-        limit: int = 200,
-        min_price: float = 2.0,
-        max_price: float | None = None,
+        min_price: float = 0.0,
+        limit: int = 50,
     ) -> list[dict]:
-        """Tier A: auctions ending between now+1m and now+window_minutes."""
         now = datetime.now(timezone.utc)
-        start_iso = (now + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        end_iso = (now + timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
+        end_cutoff = (now + timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
         filters = [
             "buyingOptions:{AUCTION}",
-            f"itemEndDate:[{start_iso}..{end_iso}]",
+            f"itemEndDate:[..{end_cutoff}]",
         ]
-        if min_price > 0 and max_price is not None and max_price > 0:
-            filters.append(f"price:[{min_price:.2f}..{max_price:.2f}],priceCurrency:USD")
-        elif min_price > 0:
-            filters.append(f"price:[{min_price:.2f}..],priceCurrency:USD")
-        elif max_price is not None and max_price > 0:
-            filters.append(f"price:[..{max_price:.2f}],priceCurrency:USD")
+        if min_price and min_price > 0:
+            filters.append(f"price:[{min_price:.2f}..]")
 
         params = {
             "q": query,
+            "category_ids": category_id,
             "filter": ",".join(filters),
             "sort": "endingSoonest",
-            "limit": min(max(limit, 1), 200),
+            "limit": min(max(int(limit), 1), 200),
         }
-        if category_id:
-            params["category_ids"] = str(category_id).strip()
-
-        resp = _request_with_retry(
-            self.session,
+        resp = self._request_with_retry(
             "GET",
-            f"{BROWSE_BASE}/item_summary/search",
-            label="ebay_search",
-            headers=self._headers(),
+            BROWSE_SEARCH_URL,
+            op_name="ebay_search",
             params=params,
+            headers=self._headers(),
         )
-        if not resp.ok:
-            raise SafeHttpError("ebay_search", resp.status_code)
-        summaries = _safe_json(resp, "ebay_search").get("itemSummaries")
-        return summaries if isinstance(summaries, list) else []
+        data = resp.json()
+        items = data.get("itemSummaries")
+        return items if isinstance(items, list) else []
 
     def search_fixed_price(
         self,
         query: str,
         category_id: str = "212",
-        max_price: float | None = None,
+        max_price: float = 0.0,
         min_price: float = 0.0,
         limit: int = 25,
     ) -> list[dict]:
-        """Buy It Now (FIXED_PRICE) newly listed items for instant alerting."""
         filters = ["buyingOptions:{FIXED_PRICE}"]
-        if min_price > 0 and max_price is not None and max_price > 0:
-            filters.append(f"price:[{min_price:.2f}..{max_price:.2f}],priceCurrency:USD")
+        if min_price > 0 and max_price > 0:
+            filters.append(f"price:[{min_price:.2f}..{max_price:.2f}]")
         elif min_price > 0:
-            filters.append(f"price:[{min_price:.2f}..],priceCurrency:USD")
-        elif max_price is not None and max_price > 0:
-            filters.append(f"price:[..{max_price:.2f}],priceCurrency:USD")
+            filters.append(f"price:[{min_price:.2f}..]")
+        elif max_price > 0:
+            filters.append(f"price:[..{max_price:.2f}]")
 
         params = {
             "q": query,
+            "category_ids": category_id,
             "filter": ",".join(filters),
             "sort": "newlyListed",
-            "limit": min(max(limit, 1), 200),
+            "limit": min(max(int(limit), 1), 200),
         }
-        if category_id:
-            params["category_ids"] = str(category_id).strip()
-
-        resp = _request_with_retry(
-            self.session,
+        resp = self._request_with_retry(
             "GET",
-            f"{BROWSE_BASE}/item_summary/search",
-            label="ebay_bin_search",
-            headers=self._headers(),
+            BROWSE_SEARCH_URL,
+            op_name="ebay_bin_search",
             params=params,
+            headers=self._headers(),
         )
-        if not resp.ok:
-            raise SafeHttpError("ebay_bin_search", resp.status_code)
-        summaries = _safe_json(resp, "ebay_bin_search").get("itemSummaries")
-        return summaries if isinstance(summaries, list) else []
+        data = resp.json()
+        items = data.get("itemSummaries")
+        return items if isinstance(items, list) else []
 
     def get_item(self, item_id: str) -> dict | None:
-        """Tier B: fetch a single item by its RESTful ID."""
         encoded_id = quote(str(item_id), safe="")
-        resp = _request_with_retry(
-            self.session,
-            "GET",
-            f"{BROWSE_BASE}/item/{encoded_id}",
-            label="ebay_get_item",
-            headers=self._headers(),
-        )
-        if resp.status_code in (404, 410):
-            return None
-        if not resp.ok:
-            raise SafeHttpError("ebay_get_item", resp.status_code)
-        return _safe_json(resp, "ebay_get_item")
+        url = BROWSE_ITEM_URL.format(item_id=encoded_id)
+        try:
+            resp = self._request_with_retry(
+                "GET",
+                url,
+                op_name="ebay_get_item",
+                headers=self._headers(),
+            )
+        except SafeHttpError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        data = resp.json()
+        return data if isinstance(data, dict) else None
