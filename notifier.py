@@ -1,0 +1,89 @@
+from datetime import datetime
+import requests
+from ebay_client import SafeHttpError, _request_with_retry
+
+_SESSION = requests.Session()
+
+
+def send_deal_alert(
+    webhook_url: str,
+    title: str,
+    item_url: str,
+    image_url: str,
+    next_bid: float,
+    shipping: float,
+    is_est_ship: bool,
+    tax: float,
+    total: float,
+    max_buy: float,
+    end_dt: datetime,
+    bid_count: int,
+    stage: int,
+    flag: str = "",
+) -> None:
+    unix_ts = int(end_dt.timestamp())
+    ship_label = f"${shipping:.2f} (est.)" if is_est_ship else f"${shipping:.2f}"
+    margin = max_buy - total
+    prefix = "🔥 [FINAL CHECK] " if stage == 2 else ""
+
+    embed: dict = {
+        "title": f"{prefix}{title}"[:256],
+        "color": 0xE67E22 if flag else (0xE74C3C if stage == 2 else 0x2ECC71),
+        "fields": [
+            {"name": "Next Bid", "value": f"${next_bid:.2f} ({bid_count} bids)", "inline": True},
+            {"name": "Shipping", "value": ship_label, "inline": True},
+            {"name": "Est. Tax", "value": f"${tax:.2f}", "inline": True},
+            {"name": "Landed Total", "value": f"**${total:.2f}**", "inline": True},
+            {"name": "Max Buy", "value": f"${max_buy:.2f} (+${margin:.2f} room)", "inline": True},
+            {"name": "Ends", "value": f"<t:{unix_ts}:R>", "inline": True},
+        ],
+    }
+    if item_url:
+        embed["url"] = item_url
+    if flag:
+        embed["description"] = f"⚠️ **{flag}**"
+    if image_url:
+        embed["thumbnail"] = {"url": image_url}
+
+    resp = _request_with_retry(
+        _SESSION,
+        "POST",
+        webhook_url,
+        label="discord_alert",
+        timeout=15,
+        json={"embeds": [embed]},
+    )
+    if not resp.ok:
+        raise SafeHttpError("discord_alert", resp.status_code)
+
+
+def send_heartbeat(
+    webhook_url: str,
+    rows_checked: int,
+    candidates_found: int,
+    shortlist_size: int,
+    dry_run: bool,
+) -> None:
+    mode = " [DRY RUN]" if dry_run else ""
+    msg = (
+        f"✅ **eBay Watcher Daily Heartbeat{mode}** — "
+        f"Rows checked: **{rows_checked}** | "
+        f"Candidates queued: **{candidates_found}** | "
+        f"Active shortlist: **{shortlist_size}**"
+    )
+    resp = _request_with_retry(
+        _SESSION,
+        "POST",
+        webhook_url,
+        label="discord_heartbeat",
+        timeout=15,
+        json={"content": msg},
+    )
+    if not resp.ok:
+        raise SafeHttpError("discord_heartbeat", resp.status_code)
+
+
+def send_failure_alert(webhook_url: str, step: str, detail: str, run_url: str = "") -> None:
+    link = f"\nLogs: {run_url}" if run_url else ""
+    msg = f"⚠️ **eBay Watcher failed** at step `{step}` — `{detail}`{link}"
+    _SESSION.post(webhook_url, json={"content": msg}, timeout=10)
