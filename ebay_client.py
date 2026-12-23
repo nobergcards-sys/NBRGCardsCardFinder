@@ -178,7 +178,7 @@ class EbayClient:
         category_id: str = "212",
         window_minutes: int = 90,
         limit: int = 200,
-        min_price: float = 0.0,
+        min_price: float = 2.0,
         max_price: float | None = None,
     ) -> list[dict]:
         """Tier A: auctions ending between now+1m and now+window_minutes."""
