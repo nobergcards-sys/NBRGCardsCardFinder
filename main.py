@@ -22,6 +22,10 @@ BIN_HIT_PATTERN = re.compile(
     r"|\bcase\s*hit\b|\bpatch\b|\brelic\b|\bmemorabilia\b|\bjersey\b"
     r"|\b1/1\b|\bone\s+of\s+one\b|\bprinting\s*plate\b|\bsuperfractor\b"
     r"|\bdowntown\b|\bkaboom\b|\bcolor\s*blast\b|\bstained\s*glass\b|\bmanga\b"
+    r"|\bsilver\b|\brefractor\b|\bxfractor\b|\bx-fractor\b|\bholo\b|\bspeckle\b|\bnegative\b"
+    r"|\boutburst\b|\bcanvas\b|\bclear\s*cut\b|\bgenesis\b|\bzebra\b"
+    r"|\bpsa\s*(?:8|9|10)\b"
+    r"|\bsir\b|\bir\b|\btg\d+\b|\bspecial\s+illustration\b|\billustration\s+rare\b"
     r")",
     flags=re.IGNORECASE,
 )
