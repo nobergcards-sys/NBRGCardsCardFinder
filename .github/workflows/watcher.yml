@@ -1,0 +1,75 @@
+name: eBay Auction Watcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_tier_a:
+        description: "Force an immediate hourly discovery sweep"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Log alerts to the Dry_Run Sheet tab instead of Discord"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: ebay-watcher-state
+  cancel-in-progress: false
+
+jobs:
+  run-watcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run watcher
+        env:
+          EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
+          EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
+          EBAY_ZIP_CODE: ${{ secrets.EBAY_ZIP_CODE }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: "gemini-3.5-flash-lite"
+          MAX_GEMINI_CALLS_PER_RUN: "15"
+          TIER_A_INTERVAL_MINUTES: "55"
+          DISCOVERY_WINDOW_MINUTES: "90"
+          ALERT_WINDOW_1_MINUTES: "30"
+          ALERT_WINDOW_2_MINUTES: "10"
+          CHEAP_FLOOR_RATIO: "0.30"
+          SHIPPING_FALLBACK: "5.00"
+          TAX_ON_SHIPPING: "true"
+          HEARTBEAT_HOUR_ET: "8"
+          FORCE_TIER_A: ${{ inputs.force_tier_a || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python main.py
+
+      - name: Notify Discord on failure (fallback)
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ ! -f /tmp/notified_failure ]; then
+            payload=$(jq -n --arg url "$RUN_URL" \
+              '{content: ("⚠️ **eBay Watcher run failed** (before Python handler). Check logs: " + $url)}')
+            curl -fsS -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL"
+          fi
