@@ -2,6 +2,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -94,15 +95,31 @@ def extract_unit_price(item: dict) -> float:
     return -1.0
 
 
-def fetch_bin_items(ebay: EbayClient, query: str, category_id: str, max_buy: float, limit: int) -> list[dict]:
+def fetch_bin_items(
+    ebay: EbayClient,
+    query: str,
+    category_id: str,
+    max_buy: float,
+    limit: int,
+    min_price: float = 0.0,
+) -> list[dict]:
     """Call EbayClient BIN search if available; otherwise return empty list safely."""
     for method_name in ("search_fixed_price", "search_bin_newly_listed", "search_buy_it_now"):
         fn = getattr(ebay, method_name, None)
         if callable(fn):
             try:
-                res = fn(query=query, category_id=category_id, max_price=max_buy, limit=limit)
+                res = fn(
+                    query=query,
+                    category_id=category_id,
+                    max_price=max_buy,
+                    min_price=min_price,
+                    limit=limit,
+                )
             except TypeError:
-                res = fn(query, category_id, max_buy)
+                try:
+                    res = fn(query=query, category_id=category_id, max_price=max_buy, limit=limit)
+                except TypeError:
+                    res = fn(query, category_id, max_buy)
             return res if isinstance(res, list) else []
     return []
 
@@ -123,6 +140,7 @@ def run(step_box: dict) -> int:
     max_gemini = env_int("MAX_GEMINI_CALLS_PER_RUN", 15)
     tier_a_interval = env_int("TIER_A_INTERVAL_MINUTES", 55)
     discovery_window = env_int("DISCOVERY_WINDOW_MINUTES", 90)
+    auction_min_price = env_float("AUCTION_MIN_PRICE", 2.0)
     win1_min = env_int("ALERT_WINDOW_1_MINUTES", 30)
     win2_min = env_int("ALERT_WINDOW_2_MINUTES", 10)
     cheap_floor = env_float("CHEAP_FLOOR_RATIO", 0.30)
@@ -137,6 +155,9 @@ def run(step_box: dict) -> int:
     bin_max_rows_per_run = env_int("BIN_MAX_ROWS_PER_RUN", 75)
     bin_min_price = env_float("BIN_MIN_PRICE", 3.50)
     bin_require_hit = env_bool("BIN_REQUIRE_HIT", True)
+
+    tier_b_max_calls = env_int("TIER_B_MAX_CALLS_PER_RUN", 40)
+    tier_b_sleep = env_float("TIER_B_SLEEP_SECONDS", 0.25)
 
     step_box["step"] = "sheets_load"
     state = SheetsState(sheet_id, sa_json)
@@ -164,6 +185,8 @@ def run(step_box: dict) -> int:
         "ai_errors": 0,
         "ai_capped": 0,
         "b_checked": 0,
+        "b_skipped_cap": 0,
+        "b_rate_limited": 0,
         "b_alerted_s1": 0,
         "b_alerted_s2": 0,
         "b_over_max": 0,
@@ -218,6 +241,13 @@ def run(step_box: dict) -> int:
 
                 # 1) Auctions ending soon -> Shortlist (Tier B)
                 try:
+                    items = ebay.search_auctions_ending_soon(
+                        query=query,
+                        category_id=category_id,
+                        window_minutes=discovery_window,
+                        min_price=auction_min_price,
+                    )
+                except TypeError:
                     items = ebay.search_auctions_ending_soon(
                         query=query,
                         category_id=category_id,
@@ -317,6 +347,7 @@ def run(step_box: dict) -> int:
                             category_id=category_id,
                             max_buy=max_buy,
                             limit=bin_limit_per_row,
+                            min_price=bin_min_price,
                         )
                     except SafeHttpError as exc:
                         counters["errors"] += 1
@@ -479,13 +510,24 @@ def run(step_box: dict) -> int:
                 else:
                     continue
 
+                if counters["b_checked"] >= tier_b_max_calls:
+                    counters["b_skipped_cap"] += 1
+                    continue
+
                 counters["b_checked"] += 1
                 try:
                     item = ebay.get_item(item_id)
                 except SafeHttpError as exc:
                     counters["errors"] += 1
                     print(f"WARN tier_b {exc}")
+                    if exc.status_code == 429:
+                        counters["b_rate_limited"] += 1
+                        time.sleep(2.0)
+                        break
                     continue
+
+                if tier_b_sleep > 0:
+                    time.sleep(tier_b_sleep)
 
                 if not item:
                     state.remove_shortlist(item_id)
@@ -643,7 +685,8 @@ def run(step_box: dict) -> int:
         f"bin_nohit={counters['bin_no_hit']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
         f"err={counters['ai_errors']} cap={counters['ai_capped']} | "
-        f"tier_b chk={counters['b_checked']} s1={counters['b_alerted_s1']} "
+        f"tier_b chk={counters['b_checked']} skip_cap={counters['b_skipped_cap']} "
+        f"rl={counters['b_rate_limited']} s1={counters['b_alerted_s1']} "
         f"s2={counters['b_alerted_s2']} over={counters['b_over_max']} | "
         f"bad={counters['bad_items']} errors={counters['errors']} | "
         f"shortlist={len(state.shortlist)} seen={len(state.seen)}"
