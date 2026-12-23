@@ -211,6 +211,7 @@ class EbayClient:
         query: str,
         category_id: str = "212",
         max_price: float | None = None,
+        min_price: float = 0.0,
         limit: int = 25,
     ) -> list[dict]:
         """Buy It Now (FIXED_PRICE) newly listed items for instant alerting."""
