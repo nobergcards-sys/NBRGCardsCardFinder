@@ -65,6 +65,21 @@ HEADERS = {
         "flag",
         "item_url",
     ],
+    "ML_Feedback": [
+        "ts",
+        "item_id",
+        "matched_row",
+        "channel",
+        "title",
+        "price",
+        "max_buy",
+        "ml_p_good",
+        "ml_decision",
+        "ai_verdict",
+        "label",
+        "source",
+        "weight",
+    ],
     "Meta": ["key", "value"],
 }
 
@@ -163,6 +178,7 @@ class SheetsState:
         self.seen: dict[str, dict] = {}
         self.meta: dict[str, str] = {}
         self.dry_run_buffer: list[list] = []
+        self.ml_feedback_buffer: list[list] = []
 
         self._prev_row_counts: dict[str, int] = {}
         self.dirty_shortlist = False
@@ -259,6 +275,9 @@ class SheetsState:
     def buffer_dry_run(self, row: list) -> None:
         self.dry_run_buffer.append(row)
 
+    def buffer_ml_feedback(self, row: list) -> None:
+        self.ml_feedback_buffer.append(row)
+
     def _safe_write_tab(self, name: str, rows: list[list]) -> None:
         """Resize if needed, write new rows starting at A1 first, then clear leftover tail."""
         ws = self.tabs[name]
@@ -316,6 +335,18 @@ class SheetsState:
                     lambda: self.tabs["Dry_Run"].append_rows(buf, value_input_option="RAW")
                 )
                 self.dry_run_buffer.clear()
+            except Exception as exc:
+                first_err = first_err or exc
+
+        if self.ml_feedback_buffer:
+            try:
+                fb_buf = list(self.ml_feedback_buffer)
+                _with_sheets_retry(
+                    lambda: self.tabs["ML_Feedback"].append_rows(
+                        fb_buf, value_input_option="RAW"
+                    )
+                )
+                self.ml_feedback_buffer.clear()
             except Exception as exc:
                 first_err = first_err or exc
 
