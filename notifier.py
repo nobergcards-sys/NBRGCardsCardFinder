@@ -1,8 +1,42 @@
 from datetime import datetime
+import time
 import requests
 from ebay_client import SafeHttpError, _request_with_retry
 
 _SESSION = requests.Session()
+
+
+def _post_discord_with_retry(webhook_url: str, payload: dict, op_name: str, timeout: int = 15) -> None:
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = _request_with_retry(
+                "POST",
+                webhook_url,
+                op_name=op_name,
+                json=payload,
+                max_attempts=1,
+                timeout=timeout,
+                session=_SESSION,
+            )
+        except SafeHttpError as exc:
+            if exc.status_code == 429 and attempt < max_attempts:
+                time.sleep(1.5 * attempt)
+                continue
+            raise
+
+        if resp.status_code == 429 and attempt < max_attempts:
+            retry_after = resp.headers.get("Retry-After", "").strip()
+            try:
+                wait_s = float(retry_after)
+            except ValueError:
+                wait_s = 1.5 * attempt
+            time.sleep(min(max(wait_s, 0.5), 10.0))
+            continue
+
+        if not resp.ok:
+            raise SafeHttpError(op_name, resp.status_code)
+        return
 
 
 def send_deal_alert(
@@ -45,16 +79,7 @@ def send_deal_alert(
     if image_url:
         embed["thumbnail"] = {"url": image_url}
 
-    resp = _request_with_retry(
-        _SESSION,
-        "POST",
-        webhook_url,
-        label="discord_alert",
-        timeout=15,
-        json={"embeds": [embed]},
-    )
-    if not resp.ok:
-        raise SafeHttpError("discord_alert", resp.status_code)
+    _post_discord_with_retry(webhook_url, {"embeds": [embed]}, "discord_alert", timeout=15)
 
 
 def send_heartbeat(
@@ -71,16 +96,7 @@ def send_heartbeat(
         f"Candidates queued: **{candidates_found}** | "
         f"Active shortlist: **{shortlist_size}**"
     )
-    resp = _request_with_retry(
-        _SESSION,
-        "POST",
-        webhook_url,
-        label="discord_heartbeat",
-        timeout=15,
-        json={"content": msg},
-    )
-    if not resp.ok:
-        raise SafeHttpError("discord_heartbeat", resp.status_code)
+    _post_discord_with_retry(webhook_url, {"content": msg}, "discord_heartbeat", timeout=15)
 
 
 def send_failure_alert(webhook_url: str, step: str, detail: str, run_url: str = "") -> None:
