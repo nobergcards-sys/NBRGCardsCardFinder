@@ -108,6 +108,46 @@ def _ask_gemini(
     return None
 
 
+def matches_watchlist_row_detailed(
+    title: str,
+    required_tokens: str,
+    compiled_regex: re.Pattern | None,
+    ai_criteria: str,
+    gemini_api_key: str,
+    gemini_model: str,
+    allow_gemini: bool,
+    skip_gemini_cached: bool = False,
+) -> tuple[bool, str, bool, bool | None]:
+    """
+    Return (is_match, reason, used_gemini, ai_verdict).
+    ai_verdict is True/False when Gemini returned a verdict, else None.
+    """
+    if not has_required_tokens(title, required_tokens):
+        return False, "token_miss", False, None
+
+    criteria = (ai_criteria or "").strip()
+
+    if compiled_regex is not None:
+        if compiled_regex.search(title):
+            return True, "regex", False, None
+    elif not criteria:
+        return True, "regex", False, None
+
+    if criteria and gemini_api_key:
+        if skip_gemini_cached:
+            return False, "ai_cached", False, None
+        if not allow_gemini:
+            return False, "ai_capped", False, None
+        verdict = _ask_gemini(title, criteria, gemini_api_key, gemini_model)
+        if verdict is True:
+            return True, "ai", True, True
+        if verdict is False:
+            return False, "ai_rejected", True, False
+        return False, "ai_error", True, None
+
+    return False, "regex_miss", False, None
+
+
 def matches_watchlist_row(
     title: str,
     required_tokens: str,
@@ -118,32 +158,14 @@ def matches_watchlist_row(
     allow_gemini: bool,
     skip_gemini_cached: bool = False,
 ) -> tuple[bool, str, bool]:
-    """
-    Return (is_match, reason, used_gemini).
-    Reasons: 'token_miss', 'regex', 'ai', 'ai_rejected', 'ai_error',
-             'ai_cached', 'ai_capped', 'regex_miss'.
-    """
-    if not has_required_tokens(title, required_tokens):
-        return False, "token_miss", False
-
-    criteria = (ai_criteria or "").strip()
-
-    if compiled_regex is not None:
-        if compiled_regex.search(title):
-            return True, "regex", False
-    elif not criteria:
-        return True, "regex", False
-
-    if criteria and gemini_api_key:
-        if skip_gemini_cached:
-            return False, "ai_cached", False
-        if not allow_gemini:
-            return False, "ai_capped", False
-        verdict = _ask_gemini(title, criteria, gemini_api_key, gemini_model)
-        if verdict is True:
-            return True, "ai", True
-        if verdict is False:
-            return False, "ai_rejected", True
-        return False, "ai_error", True
-
-    return False, "regex_miss", False
+    matched, reason, used_ai, _ = matches_watchlist_row_detailed(
+        title=title,
+        required_tokens=required_tokens,
+        compiled_regex=compiled_regex,
+        ai_criteria=ai_criteria,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        allow_gemini=allow_gemini,
+        skip_gemini_cached=skip_gemini_cached,
+    )
+    return matched, reason, used_ai
