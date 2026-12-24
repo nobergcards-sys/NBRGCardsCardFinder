@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,8 @@ from sheets_state import SheetsState, parse_iso, safe_int
 
 ET = ZoneInfo("America/New_York")
 NOTIFIED_MARKER = "/tmp/notified_failure"
+
+COMC_SELLERS = {"comc", "comc_consignment"}
 
 BIN_HIT_PATTERN = re.compile(
     r"(?:"
@@ -30,6 +33,30 @@ BIN_HIT_PATTERN = re.compile(
     r")",
     flags=re.IGNORECASE,
 )
+
+
+def where(exc: BaseException) -> str:
+    tb = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    if not tb:
+        return "unknown:0"
+    last = tb[-1]
+    filename = last.filename.rsplit("/", 1)[-1]
+    return f"{filename}:{last.lineno}"
+
+
+def is_comc_bin_listing(item: dict, *, is_bin: bool) -> bool:
+    if not is_bin:
+        return False
+
+    seller = item.get("seller") or {}
+    if isinstance(seller, dict):
+        username = str(seller.get("username") or "").strip().lower()
+        if username == "comc" or username.startswith("comc_") or username in COMC_SELLERS:
+            return True
+
+    title = str(item.get("title") or "").lower()
+    url = str(item.get("itemWebUrl") or item.get("itemAffiliateWebUrl") or "").lower()
+    return "comc" in url or bool(re.search(r"\bcomc\b", title))
 
 
 def env_float(name: str, default: float) -> float:
@@ -177,6 +204,7 @@ def run(step_box: dict) -> int:
         "a_over_max": 0,
         "missing_end_date": 0,
         "bin_rows": 0,
+        "bin_comc_filtered": 0,
         "bin_alerted": 0,
         "bin_over_max": 0,
         "bin_too_cheap": 0,
@@ -245,7 +273,7 @@ def run(step_box: dict) -> int:
                 ai_tag = criteria_hash(ai_criteria) if ai_criteria else ""
                 category_id = row.get("category_id", "").strip() or "212"
 
-                # 1) Auctions ending soon -> Shortlist (Tier B)
+                # 1) Auctions ending soon -> Shortlist (Tier B; COMC auctions intentionally allowed)
                 try:
                     items = ebay.search_auctions_ending_soon(
                         query=query,
@@ -345,7 +373,7 @@ def run(step_box: dict) -> int:
                         counters["added"] += 1
                     except Exception as exc:
                         counters["bad_items"] += 1
-                        print(f"WARN tier_a_item {type(exc).__name__}")
+                        print(f"WARN tier_a_item at {where(exc)}: {type(exc).__name__}")
                         if item_id:
                             state.mark_seen(item_id, "bad_item", seen_expiry_for(None, now))
                         continue
@@ -374,6 +402,14 @@ def run(step_box: dict) -> int:
                                 time.sleep(3.0)
                                 break
                         bin_items = []
+
+                    before_bin_count = len(bin_items)
+                    bin_items = [
+                        it
+                        for it in bin_items
+                        if not (isinstance(it, dict) and is_comc_bin_listing(it, is_bin=True))
+                    ]
+                    counters["bin_comc_filtered"] += before_bin_count - len(bin_items)
 
                     for item in bin_items:
                         item_id = ""
@@ -468,33 +504,43 @@ def run(step_box: dict) -> int:
                                         item_url,
                                     ]
                                 )
+                                seen_status = "bin_dry_run"
                             else:
-                                send_deal_alert(
-                                    webhook_url=webhook_url,
-                                    title=f"[BIN] {title}",
-                                    item_url=item_url,
-                                    image_url=image_url,
-                                    next_bid=price,
-                                    shipping=shipping,
-                                    is_est_ship=is_est_ship,
-                                    tax=tax,
-                                    total=total,
-                                    max_buy=max_buy,
-                                    end_dt=end_dt or (now + timedelta(days=7)),
-                                    bid_count=0,
-                                    stage=0,
-                                    flag=flag,
-                                )
+                                try:
+                                    send_deal_alert(
+                                        webhook_url=webhook_url,
+                                        title=f"[BIN] {title}",
+                                        item_url=item_url,
+                                        image_url=image_url,
+                                        next_bid=price,
+                                        shipping=shipping,
+                                        is_est_ship=is_est_ship,
+                                        tax=tax,
+                                        total=total,
+                                        max_buy=max_buy,
+                                        end_dt=end_dt or (now + timedelta(days=7)),
+                                        bid_count=0,
+                                        stage=0,
+                                        flag=flag,
+                                    )
+                                    seen_status = "bin_alerted"
+                                except Exception as alert_exc:
+                                    counters["errors"] += 1
+                                    print(
+                                        f"WARN bin_alert at {where(alert_exc)}: "
+                                        f"{type(alert_exc).__name__}: {alert_exc}"
+                                    )
+                                    continue
 
-                            state.mark_seen(item_id, "bin_dry_run" if dry_run else "bin_alerted", exp_iso)
+                            state.mark_seen(item_id, seen_status, exp_iso)
                             counters["bin_alerted"] += 1
                         except SafeHttpError as exc:
                             counters["errors"] += 1
-                            print(f"WARN bin_alert {exc}")
+                            print(f"WARN bin_item http at {where(exc)}: {exc}")
                             continue
                         except Exception as exc:
                             counters["bad_items"] += 1
-                            print(f"WARN bin_item {type(exc).__name__}")
+                            print(f"WARN bin_item at {where(exc)}: {type(exc).__name__}")
                             if item_id:
                                 state.mark_seen(item_id, "bad_item", seen_expiry_for(None, now))
                             continue
@@ -643,9 +689,12 @@ def run(step_box: dict) -> int:
                             stage=target_stage,
                             flag=flag,
                         )
-                    except SafeHttpError as exc:
+                    except Exception as alert_exc:
                         counters["errors"] += 1
-                        print(f"WARN {exc}")
+                        print(
+                            f"WARN tier_b_alert at {where(alert_exc)}: "
+                            f"{type(alert_exc).__name__}: {alert_exc}"
+                        )
                         continue
 
                 if target_stage == 1:
@@ -657,7 +706,7 @@ def run(step_box: dict) -> int:
                     counters["b_alerted_s2"] += 1
             except Exception as exc:
                 counters["bad_items"] += 1
-                print(f"WARN tier_b_item {type(exc).__name__}")
+                print(f"WARN tier_b_item at {where(exc)}: {type(exc).__name__}")
                 state.mark_seen(item_id, "bad_item", seen_expiry_for(None, now))
                 state.remove_shortlist(item_id)
                 continue
@@ -678,9 +727,9 @@ def run(step_box: dict) -> int:
                 state.set_meta("last_heartbeat_date", today_str)
                 state.set_meta("daily_rows_checked", "0")
                 state.set_meta("daily_candidates_found", "0")
-            except SafeHttpError as exc:
+            except Exception as hb_exc:
                 counters["errors"] += 1
-                print(f"WARN {exc}")
+                print(f"WARN heartbeat at {where(hb_exc)}: {type(hb_exc).__name__}: {hb_exc}")
     except BaseException:
         in_error = True
         raise
@@ -690,7 +739,7 @@ def run(step_box: dict) -> int:
             step_box["step"] = "sheets_save"
             state.save()
         except Exception as save_exc:
-            print(f"WARN sheets_save {type(save_exc).__name__}")
+            print(f"WARN sheets_save at {where(save_exc)}: {type(save_exc).__name__}")
             if not in_error:
                 raise
             step_box["step"] = saved_step
@@ -704,9 +753,9 @@ def run(step_box: dict) -> int:
         f"bad_tax={counters['rows_bad_tax']} bad_re={counters['rows_bad_regex']} "
         f"added={counters['added']} a_over={counters['a_over_max']} "
         f"missing_end={counters['missing_end_date']} | "
-        f"bin_rows={counters['bin_rows']} bin_ok={counters['bin_alerted']} "
-        f"bin_over={counters['bin_over_max']} bin_low={counters['bin_too_cheap']} "
-        f"bin_nohit={counters['bin_no_hit']} | "
+        f"bin_rows={counters['bin_rows']} bin_comc={counters['bin_comc_filtered']} "
+        f"bin_ok={counters['bin_alerted']} bin_over={counters['bin_over_max']} "
+        f"bin_low={counters['bin_too_cheap']} bin_nohit={counters['bin_no_hit']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
         f"err={counters['ai_errors']} cap={counters['ai_capped']} | "
         f"tier_b chk={counters['b_checked']} skip_cap={counters['b_skipped_cap']} "
