@@ -20,6 +20,15 @@ class SafeHttpError(Exception):
         super().__init__(f"{op_name}: HTTP {status_code}")
 
 
+def _safe_json(resp: requests.Response, op_name: str) -> dict:
+    """Parse JSON safely so empty/HTML responses surface as SafeHttpError instead of TypeError."""
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise SafeHttpError(op_name, resp.status_code or 502) from exc
+    return data if isinstance(data, dict) else {}
+
+
 def _request_with_retry(
     method: str,
     url: str,
@@ -34,8 +43,14 @@ def _request_with_retry(
     timeout: int = 15,
     max_backoff: float = 5.0,
     session: requests.Session | None = None,
+    **kwargs,
 ) -> requests.Response:
-    """Module-level retry helper (compatible with both notifier.py and EbayClient)."""
+    """Module-level retry helper (compatible with notifier.py and EbayClient)."""
+    if "label" in kwargs and op_name == "http_request":
+        op_name = str(kwargs.pop("label"))
+    if "retries" in kwargs:
+        max_attempts = max(int(kwargs.pop("retries")), 1)
+
     client = session if session is not None else requests
     payload = json if json is not None else json_body
     last_status = 0
@@ -164,7 +179,7 @@ class EbayClient:
             headers=headers,
             data=data,
         )
-        payload = resp.json()
+        payload = _safe_json(resp, "ebay_oauth")
         self._access_token = payload.get("access_token", "")
         expires_in = int(payload.get("expires_in", 7200))
         self._token_expires_at = now + expires_in
@@ -238,7 +253,7 @@ class EbayClient:
             params=params,
             headers=self._headers(),
         )
-        data = resp.json()
+        data = _safe_json(resp, "ebay_search")
         items = data.get("itemSummaries")
         return items if isinstance(items, list) else []
 
@@ -272,7 +287,7 @@ class EbayClient:
             params=params,
             headers=self._headers(),
         )
-        data = resp.json()
+        data = _safe_json(resp, "ebay_bin_search")
         items = data.get("itemSummaries")
         return items if isinstance(items, list) else []
 
@@ -290,5 +305,5 @@ class EbayClient:
             if exc.status_code == 404:
                 return None
             raise
-        data = resp.json()
-        return data if isinstance(data, dict) else None
+        data = _safe_json(resp, "ebay_get_item")
+        return data if data else None
