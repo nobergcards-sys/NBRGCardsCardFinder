@@ -1,0 +1,228 @@
+import argparse
+import json
+import math
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+SERIAL_RE = re.compile(r"/(\d+)\b")
+LOT_RE = re.compile(
+    r"\b(?:lot|lots|pick your|you pick|choice|select a|\d+\s*autographs?)\b",
+    re.IGNORECASE,
+)
+AUTO_RE = re.compile(r"\b(?:auto|autograph|au|on-card)\b", re.IGNORECASE)
+SLAB_RE = re.compile(r"\b(?:psa|bgs|cgc|sgc|tag|ace)\s*\d*\b", re.IGNORECASE)
+NON_HOLO_RE = re.compile(r"\bnon-?\s*holo\b", re.IGNORECASE)
+FOREIGN_RE = re.compile(r"\b(?:jp|japan|japanese|korean|chinese)\b", re.IGNORECASE)
+REPRINT_RE = re.compile(
+    r"\b(?:reprint|replica|proxy|custom|facsimile|digital|break)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class GateConfig:
+    mode: str = "shadow"  # off | shadow | active
+    low_thresh: float = 0.18
+    high_thresh: float = 0.85
+    ai_min_price: float = 18.0
+    model_path: str = "models/tier_a_gate.json"
+    feedback_log_path: str = "/tmp/ml_feedback.jsonl"
+    lr: float = 0.08
+    l2: float = 1e-3
+    epochs: int = 12
+
+
+def extract_features(row: Dict) -> Dict[str, float]:
+    title = (row.get("title") or "").strip()
+    price = float(row.get("price") or 0.0)
+    max_buy = max(float(row.get("max_buy") or 1.0), 0.01)
+    matched_row = str(row.get("matched_row") or "unknown")
+    channel = str(row.get("channel") or "auction")
+
+    serials = [int(m) for m in SERIAL_RE.findall(title)]
+    min_serial = min(serials) if serials else 0
+
+    feats: Dict[str, float] = {
+        "bias": 1.0,
+        "price_ratio": min(price / max_buy, 2.0),
+        "log_price": math.log1p(max(price, 0.0)) / 5.0,
+        "is_bin": 1.0 if channel == "bin" else 0.0,
+        "has_auto": 1.0 if AUTO_RE.search(title) else 0.0,
+        "has_slab": 1.0 if SLAB_RE.search(title) else 0.0,
+        "is_low_num": 1.0 if (0 < min_serial <= 99) else 0.0,
+        "is_mid_num": 1.0 if (99 < min_serial <= 499) else 0.0,
+        "has_lot_signal": 1.0 if LOT_RE.search(title) else 0.0,
+        "has_non_holo": 1.0 if NON_HOLO_RE.search(title) else 0.0,
+        "has_foreign": 1.0 if FOREIGN_RE.search(title) else 0.0,
+        "has_reprint": 1.0 if REPRINT_RE.search(title) else 0.0,
+        f"row:{matched_row}": 1.0,
+    }
+
+    tokens = set(re.findall(r"[a-z0-9]+", title.lower()))
+    for tok in tokens:
+        bucket = hash(f"w:{tok}") % 256
+        key = f"h:{bucket}"
+        feats[key] = feats.get(key, 0.0) + 0.25
+    return feats
+
+
+class LogisticGateModel:
+    def __init__(self, weights: Optional[Dict[str, float]] = None):
+        self.weights: Dict[str, float] = dict(weights or {})
+
+    @staticmethod
+    def _sigmoid(z: float) -> float:
+        if z >= 0:
+            return 1.0 / (1.0 + math.exp(-z))
+        ez = math.exp(z)
+        return ez / (1.0 + ez)
+
+    def predict_proba(self, feats: Dict[str, float]) -> float:
+        z = sum(self.weights.get(k, 0.0) * v for k, v in feats.items())
+        return self._sigmoid(z)
+
+    def fit(self, examples: List[Tuple[Dict, int, float]], cfg: GateConfig) -> None:
+        for _ in range(cfg.epochs):
+            for row, y, w in examples:
+                feats = extract_features(row)
+                p = self.predict_proba(feats)
+                err = (p - y) * w
+                for k, v in feats.items():
+                    wk = self.weights.get(k, 0.0)
+                    grad = err * v + cfg.l2 * wk
+                    self.weights[k] = wk - cfg.lr * grad
+
+    def save(self, path: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.weights, f)
+
+    @classmethod
+    def load(cls, path: str) -> "LogisticGateModel":
+        with open(path, "r", encoding="utf-8") as f:
+            return cls(json.load(f))
+
+
+class TierAGate:
+    def __init__(self, cfg: GateConfig):
+        self.cfg = cfg
+        self.model: Optional[LogisticGateModel] = None
+        if cfg.mode != "off" and cfg.model_path and os.path.exists(cfg.model_path):
+            try:
+                self.model = LogisticGateModel.load(cfg.model_path)
+            except Exception as exc:
+                print(f"WARN ml_gate load failed: {type(exc).__name__}")
+                self.model = None
+
+    def score_and_route(self, row: Dict) -> Dict:
+        mode = (self.cfg.mode or "off").lower()
+        price = float(row.get("price") or 0.0)
+        max_buy = float(row.get("max_buy") or 0.0)
+        title = row.get("title") or ""
+
+        if mode == "off" or self.model is None:
+            return {"decision": "pass", "p_good": None, "reason": "ml_off", "mode": mode}
+
+        if price > max_buy or LOT_RE.search(title) or REPRINT_RE.search(title):
+            return {"decision": "drop", "p_good": 0.0, "reason": "hard_guardrail", "mode": mode}
+
+        p_good = self.model.predict_proba(extract_features(row))
+        if p_good <= self.cfg.low_thresh and price < self.cfg.ai_min_price:
+            decision, reason = "drop", "ml_confident_drop"
+        elif p_good >= self.cfg.high_thresh:
+            decision, reason = "pass", "ml_confident_pass"
+        else:
+            decision, reason = "ai_review", "ml_uncertain"
+
+        return {
+            "decision": decision,
+            "p_good": round(p_good, 4),
+            "reason": reason,
+            "mode": mode,
+        }
+
+    def log_event(self, payload: Dict) -> None:
+        path = self.cfg.feedback_log_path
+        if not path:
+            return
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **payload}
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+        except Exception as exc:
+            print(f"WARN ml_feedback_log: {type(exc).__name__}")
+
+
+def _load_labeled_records(path: str, half_life_days: float = 45.0) -> List[Tuple[datetime, Dict, int, float]]:
+    now = datetime.now(timezone.utc)
+    rows: List[Tuple[datetime, Dict, int, float]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            label = rec.get("label")
+            if label not in (0, 1):
+                continue
+            ts_raw = rec.get("ts") or ""
+            try:
+                ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            except ValueError:
+                ts = now
+            age_days = max((now - ts).total_seconds() / 86400.0, 0.0)
+            decay = 0.5 ** (age_days / max(half_life_days, 1.0))
+            base_w = float(rec.get("weight", 0.5))
+            rows.append((ts, rec, int(label), max(base_w * decay, 0.05)))
+    rows.sort(key=lambda x: x[0])
+    return rows
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train/evaluate Tier A ML gate.")
+    parser.add_argument("command", choices=["train", "eval"])
+    parser.add_argument("--log", default="/tmp/ml_feedback.jsonl")
+    parser.add_argument("--out", default="models/tier_a_gate.json")
+    parser.add_argument("--half-life-days", type=float, default=45.0)
+    args = parser.parse_args()
+
+    records = _load_labeled_records(args.log, args.half_life_days)
+    if len(records) < 20:
+        raise SystemExit(f"Need at least 20 labeled records, found {len(records)}")
+
+    split = int(len(records) * 0.8)
+    train_recs = records[:split]
+    val_recs = records[split:]
+
+    cfg = GateConfig(model_path=args.out)
+    model = LogisticGateModel()
+    model.fit([(r, y, w) for _, r, y, w in train_recs], cfg)
+
+    correct = 0
+    fn_high_cap = 0
+    for _, r, y, _ in val_recs:
+        p = model.predict_proba(extract_features(r))
+        pred = 1 if p >= 0.5 else 0
+        if pred == y:
+            correct += 1
+        if y == 1 and float(r.get("price") or 0.0) >= cfg.ai_min_price and p <= cfg.low_thresh:
+            fn_high_cap += 1
+
+    acc = correct / max(len(val_recs), 1)
+    print(f"val_n={len(val_recs)} val_acc={acc:.3f} high_cap_fn={fn_high_cap}")
+
+    if args.command == "train":
+        model.save(args.out)
+        print(f"Saved model to {args.out}")
+
+
+if __name__ == "__main__":
+    main()
