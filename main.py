@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ebay_client import EbayClient, SafeHttpError, extract_shipping, next_bid_amount
-from filters import compile_exclusion_pattern, criteria_hash, matches_watchlist_row
+from filters import compile_exclusion_pattern, criteria_hash, matches_watchlist_row_detailed
+from ml_gate import GateConfig, TierAGate
 from notifier import send_deal_alert, send_failure_alert, send_heartbeat
 from sheets_state import SheetsState, parse_iso, safe_int
 
@@ -186,6 +187,17 @@ def run(step_box: dict) -> int:
     tier_b_max_calls = env_int("TIER_B_MAX_CALLS_PER_RUN", 80)
     tier_b_sleep = env_float("TIER_B_SLEEP_SECONDS", 0.25)
 
+    ml_gate = TierAGate(
+        GateConfig(
+            mode=os.environ.get("ML_GATE_MODE", "shadow").strip().lower(),
+            low_thresh=env_float("ML_LOW_THRESH", 0.18),
+            high_thresh=env_float("ML_HIGH_THRESH", 0.85),
+            ai_min_price=env_float("ML_AI_MIN_PRICE", 18.0),
+            model_path=os.environ.get("ML_MODEL_PATH", "models/tier_a_gate.json"),
+            feedback_log_path=os.environ.get("ML_FEEDBACK_LOG_PATH", "/tmp/ml_feedback.jsonl"),
+        )
+    )
+
     step_box["step"] = "sheets_load"
     state = SheetsState(sheet_id, sa_json)
     state.load()
@@ -213,6 +225,8 @@ def run(step_box: dict) -> int:
         "ai_rejected": 0,
         "ai_errors": 0,
         "ai_capped": 0,
+        "ml_dropped": 0,
+        "ml_passed": 0,
         "b_checked": 0,
         "b_skipped_cap": 0,
         "b_rate_limited": 0,
@@ -328,19 +342,76 @@ def run(step_box: dict) -> int:
                         if row_excl_re and row_excl_re.search(title):
                             continue
 
-                        ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
-                        matched, reason, used_ai = matches_watchlist_row(
-                            title=title,
-                            required_tokens=req_tokens,
-                            compiled_regex=compiled_regex,
-                            ai_criteria=ai_criteria,
-                            gemini_api_key=gemini_key,
-                            gemini_model=gemini_model,
-                            allow_gemini=counters["ai_calls"] < max_gemini,
-                            skip_gemini_cached=bool(ai_seen_key and ai_seen_key in state.seen),
+                        ml_route = ml_gate.score_and_route(
+                            {
+                                "item_id": item_id,
+                                "title": title,
+                                "price": cur_bid if cur_bid >= 0 else 0.0,
+                                "max_buy": max_buy,
+                                "matched_row": idx,
+                                "channel": "auction",
+                            }
                         )
+                        if ml_gate.cfg.mode == "active" and ml_route["decision"] == "drop":
+                            counters["ml_dropped"] += 1
+                            ml_gate.log_event(
+                                {
+                                    "item_id": item_id,
+                                    "matched_row": idx,
+                                    "channel": "auction",
+                                    "title": title,
+                                    "price": cur_bid,
+                                    "max_buy": max_buy,
+                                    "ml_p_good": ml_route["p_good"],
+                                    "ml_decision": "drop",
+                                    "ai_verdict": None,
+                                    "label": 0,
+                                    "source": "ml_active_drop",
+                                    "weight": 0.25,
+                                },
+                                sheets_state=state,
+                            )
+                            continue
+
+                        ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
+                        if (
+                            ml_gate.cfg.mode == "active"
+                            and ml_route["decision"] == "pass"
+                            and not ai_criteria
+                        ):
+                            matched, reason, used_ai, ai_verdict = True, "ml_pass", False, None
+                            counters["ml_passed"] += 1
+                        else:
+                            matched, reason, used_ai, ai_verdict = matches_watchlist_row_detailed(
+                                title=title,
+                                required_tokens=req_tokens,
+                                compiled_regex=compiled_regex,
+                                ai_criteria=ai_criteria,
+                                gemini_api_key=gemini_key,
+                                gemini_model=gemini_model,
+                                allow_gemini=counters["ai_calls"] < max_gemini,
+                                skip_gemini_cached=bool(ai_seen_key and ai_seen_key in state.seen),
+                            )
+
                         if used_ai:
                             counters["ai_calls"] += 1
+                            ml_gate.log_event(
+                                {
+                                    "item_id": item_id,
+                                    "matched_row": idx,
+                                    "channel": "auction",
+                                    "title": title,
+                                    "price": cur_bid,
+                                    "max_buy": max_buy,
+                                    "ml_p_good": ml_route["p_good"],
+                                    "ml_decision": ml_route["decision"],
+                                    "ai_verdict": ai_verdict,
+                                    "label": 1 if ai_verdict else 0,
+                                    "source": "gemini_teacher",
+                                    "weight": 0.55,
+                                },
+                                sheets_state=state,
+                            )
 
                         if not matched:
                             exp_iso = seen_expiry_for(end_dt, now)
@@ -444,19 +515,76 @@ def run(step_box: dict) -> int:
                                 state.mark_seen(item_id, "bin_no_hit", exp_iso)
                                 continue
 
-                            ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
-                            matched, reason, used_ai = matches_watchlist_row(
-                                title=title,
-                                required_tokens=req_tokens,
-                                compiled_regex=compiled_regex,
-                                ai_criteria=ai_criteria,
-                                gemini_api_key=gemini_key,
-                                gemini_model=gemini_model,
-                                allow_gemini=counters["ai_calls"] < max_gemini,
-                                skip_gemini_cached=bool(ai_seen_key and ai_seen_key in state.seen),
+                            ml_route = ml_gate.score_and_route(
+                                {
+                                    "item_id": item_id,
+                                    "title": title,
+                                    "price": price,
+                                    "max_buy": max_buy,
+                                    "matched_row": idx,
+                                    "channel": "bin",
+                                }
                             )
+                            if ml_gate.cfg.mode == "active" and ml_route["decision"] == "drop":
+                                counters["ml_dropped"] += 1
+                                ml_gate.log_event(
+                                    {
+                                        "item_id": item_id,
+                                        "matched_row": idx,
+                                        "channel": "bin",
+                                        "title": title,
+                                        "price": price,
+                                        "max_buy": max_buy,
+                                        "ml_p_good": ml_route["p_good"],
+                                        "ml_decision": "drop",
+                                        "ai_verdict": None,
+                                        "label": 0,
+                                        "source": "ml_active_drop",
+                                        "weight": 0.25,
+                                    },
+                                    sheets_state=state,
+                                )
+                                continue
+
+                            ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
+                            if (
+                                ml_gate.cfg.mode == "active"
+                                and ml_route["decision"] == "pass"
+                                and not ai_criteria
+                            ):
+                                matched, reason, used_ai, ai_verdict = True, "ml_pass", False, None
+                                counters["ml_passed"] += 1
+                            else:
+                                matched, reason, used_ai, ai_verdict = matches_watchlist_row_detailed(
+                                    title=title,
+                                    required_tokens=req_tokens,
+                                    compiled_regex=compiled_regex,
+                                    ai_criteria=ai_criteria,
+                                    gemini_api_key=gemini_key,
+                                    gemini_model=gemini_model,
+                                    allow_gemini=counters["ai_calls"] < max_gemini,
+                                    skip_gemini_cached=bool(ai_seen_key and ai_seen_key in state.seen),
+                                )
+
                             if used_ai:
                                 counters["ai_calls"] += 1
+                                ml_gate.log_event(
+                                    {
+                                        "item_id": item_id,
+                                        "matched_row": idx,
+                                        "channel": "bin",
+                                        "title": title,
+                                        "price": price,
+                                        "max_buy": max_buy,
+                                        "ml_p_good": ml_route["p_good"],
+                                        "ml_decision": ml_route["decision"],
+                                        "ai_verdict": ai_verdict,
+                                        "label": 1 if ai_verdict else 0,
+                                        "source": "gemini_teacher",
+                                        "weight": 0.55,
+                                    },
+                                    sheets_state=state,
+                                )
 
                             if not matched:
                                 if reason == "ai_rejected" and ai_seen_key:
@@ -757,7 +885,8 @@ def run(step_box: dict) -> int:
         f"bin_ok={counters['bin_alerted']} bin_over={counters['bin_over_max']} "
         f"bin_low={counters['bin_too_cheap']} bin_nohit={counters['bin_no_hit']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
-        f"err={counters['ai_errors']} cap={counters['ai_capped']} | "
+        f"err={counters['ai_errors']} cap={counters['ai_capped']} "
+        f"ml_drop={counters['ml_dropped']} ml_pass={counters['ml_passed']} | "
         f"tier_b chk={counters['b_checked']} skip_cap={counters['b_skipped_cap']} "
         f"rl={counters['b_rate_limited']} s1={counters['b_alerted_s1']} "
         f"s2={counters['b_alerted_s2']} over={counters['b_over_max']} | "
