@@ -183,7 +183,7 @@ def run(step_box: dict) -> int:
     bin_min_price = env_float("BIN_MIN_PRICE", 3.50)
     bin_require_hit = env_bool("BIN_REQUIRE_HIT", True)
 
-    tier_b_max_calls = env_int("TIER_B_MAX_CALLS_PER_RUN", 40)
+    tier_b_max_calls = env_int("TIER_B_MAX_CALLS_PER_RUN", 80)
     tier_b_sleep = env_float("TIER_B_SLEEP_SECONDS", 0.25)
 
     step_box["step"] = "sheets_load"
