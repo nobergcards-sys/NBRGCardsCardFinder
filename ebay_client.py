@@ -228,7 +228,7 @@ class EbayClient:
         category_id: str = "212",
         window_minutes: int = 90,
         min_price: float = 0.0,
-        limit: int = 50,
+        limit: int = 200,
     ) -> list[dict]:
         now = datetime.now(timezone.utc)
         end_cutoff = (now + timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
