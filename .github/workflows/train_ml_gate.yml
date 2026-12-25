@@ -1,0 +1,43 @@
+name: Train ML Gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Export ML_Feedback from Google Sheets
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          ML_FEEDBACK_LOG_PATH: /tmp/ml_feedback.jsonl
+        run: python export_feedback.py
+
+      - name: Evaluate model
+        run: python ml_gate.py eval --log /tmp/ml_feedback.jsonl
+
+      - name: Train and save model
+        run: python ml_gate.py train --log /tmp/ml_feedback.jsonl --out models/tier_a_gate.json
+
+      - name: Commit trained model
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add models/tier_a_gate.json
+          git diff --cached --quiet || git commit -m "chore: update tier_a_gate.json"
+          git push
