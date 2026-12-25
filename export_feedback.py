@@ -38,12 +38,28 @@ def main() -> None:
         os.makedirs(parent, exist_ok=True)
 
     written = 0
+    overridden = 0
     with open(out_path, "w", encoding="utf-8") as f:
         for raw in values[1:]:
             row = {headers[i]: (raw[i] if i < len(raw) else "") for i in range(len(headers))}
-            label_raw = str(row.get("label", "")).strip()
-            if label_raw not in ("0", "1"):
-                continue
+
+            # Check manual_override by header name, falling back to column N (index 13)
+            override_raw = str(row.get("manual_override", "")).strip()
+            if override_raw == "" and len(raw) > 13:
+                override_raw = str(raw[13]).strip()
+
+            if override_raw in ("0", "1"):
+                label = int(override_raw)
+                source = "manual_override"
+                weight = 1.0
+                overridden += 1
+            else:
+                label_raw = str(row.get("label", "")).strip()
+                if label_raw not in ("0", "1"):
+                    continue
+                label = int(label_raw)
+                source = str(row.get("source", "")).strip()
+                weight = _to_float(row.get("weight"), 0.5)
 
             p_raw = str(row.get("ml_p_good", "")).strip()
             rec = {
@@ -57,14 +73,14 @@ def main() -> None:
                 "ml_p_good": _to_float(p_raw, 0.0) if p_raw != "" else None,
                 "ml_decision": str(row.get("ml_decision", "")).strip(),
                 "ai_verdict": str(row.get("ai_verdict", "")).strip(),
-                "label": int(label_raw),
-                "source": str(row.get("source", "")).strip(),
-                "weight": _to_float(row.get("weight"), 0.5),
+                "label": label,
+                "source": source,
+                "weight": weight,
             }
             f.write(json.dumps(rec) + "\n")
             written += 1
 
-    print(f"Exported {written} labeled rows to {out_path}")
+    print(f"Exported {written} labeled rows ({overridden} manual overrides) to {out_path}")
 
 
 if __name__ == "__main__":
