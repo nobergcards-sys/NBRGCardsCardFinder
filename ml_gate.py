@@ -25,7 +25,7 @@ REPRINT_RE = re.compile(
 
 @dataclass
 class GateConfig:
-    mode: str = "shadow"  # off | shadow | active
+    mode: str = "active"  # off | shadow | active
     low_thresh: float = 0.18
     high_thresh: float = 0.85
     ai_min_price: float = 18.0
