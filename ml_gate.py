@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
+from filters import normalize_reason
+
 SERIAL_RE = re.compile(r"/(\d+)\b")
 LOT_RE = re.compile(
     r"\b(?:lot|lots|pick your|you pick|choice|select a|\d+\s*autographs?)\b",
@@ -166,6 +168,13 @@ class TierAGate:
 
     def build_feedback_row(self, record: Dict, ts_iso: Optional[str] = None) -> List:
         ts = ts_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        label_raw = record.get("label")
+        label_val = "" if label_raw is None or label_raw == "" else int(label_raw)
+        is_match = label_val == 1
+        override_raw = str(record.get("manual_override") or "").strip()
+        override_val = override_raw if override_raw in {"0", "1"} else ""
+        reason_val = normalize_reason(record.get("reason", ""), match=is_match)
+
         return [
             ts,
             str(record.get("item_id", "")),
@@ -177,14 +186,20 @@ class TierAGate:
             "" if record.get("ml_p_good") is None else record.get("ml_p_good"),
             str(record.get("ml_decision", "")),
             "" if record.get("ai_verdict") is None else str(record.get("ai_verdict")),
-            "" if record.get("label") is None else int(record.get("label")),
+            label_val,
             str(record.get("source", "")),
             record.get("weight", ""),
+            override_val,  # Col N: manual_override
+            reason_val,    # Col O: reason
         ]
 
     def log_event(self, payload: Dict, sheets_state=None) -> None:
         ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         record = {"ts": ts_iso, **payload}
+        if "reason" in record:
+            label_raw = record.get("label")
+            is_match = label_raw in (1, "1", True)
+            record["reason"] = normalize_reason(record.get("reason", ""), match=is_match)
 
         path = self.cfg.feedback_log_path
         if path:
