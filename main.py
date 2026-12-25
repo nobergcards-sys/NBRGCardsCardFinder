@@ -1,5 +1,6 @@
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -186,6 +187,7 @@ def run(step_box: dict) -> int:
 
     tier_b_max_calls = env_int("TIER_B_MAX_CALLS_PER_RUN", 80)
     tier_b_sleep = env_float("TIER_B_SLEEP_SECONDS", 0.25)
+    non_ai_sample_rate = env_float("ML_NON_AI_SAMPLE_RATE", 0.05)
 
     ml_gate = TierAGate(
         GateConfig(
@@ -193,6 +195,7 @@ def run(step_box: dict) -> int:
             low_thresh=env_float("ML_LOW_THRESH", 0.18),
             high_thresh=env_float("ML_HIGH_THRESH", 0.85),
             ai_min_price=env_float("ML_AI_MIN_PRICE", 18.0),
+            hold_drops_in_active=env_bool("ML_HOLD_DROPS_IN_ACTIVE", False),
             model_path=os.environ.get("ML_MODEL_PATH", "models/tier_a_gate.json"),
             feedback_log_path=os.environ.get("ML_FEEDBACK_LOG_PATH", "/tmp/ml_feedback.jsonl"),
         )
@@ -225,8 +228,8 @@ def run(step_box: dict) -> int:
         "ai_rejected": 0,
         "ai_errors": 0,
         "ai_capped": 0,
-        "ml_dropped": 0,
-        "ml_passed": 0,
+        "ml_held": 0,
+        "ml_sent": 0,
         "b_checked": 0,
         "b_skipped_cap": 0,
         "b_rate_limited": 0,
@@ -352,8 +355,13 @@ def run(step_box: dict) -> int:
                                 "channel": "auction",
                             }
                         )
-                        if ml_gate.cfg.mode == "active" and ml_route["decision"] == "drop":
-                            counters["ml_dropped"] += 1
+                        if (
+                            ml_gate.cfg.mode == "active"
+                            and ml_gate.cfg.hold_drops_in_active
+                            and ml_route["decision"] == "hold"
+                            and ml_route["reason"] == "hard_guardrail"
+                        ):
+                            counters["ml_held"] += 1
                             ml_gate.log_event(
                                 {
                                     "item_id": item_id,
@@ -363,10 +371,10 @@ def run(step_box: dict) -> int:
                                     "price": cur_bid,
                                     "max_buy": max_buy,
                                     "ml_p_good": ml_route["p_good"],
-                                    "ml_decision": "drop",
+                                    "ml_decision": "hold",
                                     "ai_verdict": None,
                                     "label": 0,
-                                    "source": "ml_active_drop",
+                                    "source": "ml_active_hold",
                                     "weight": 0.25,
                                 },
                                 sheets_state=state,
@@ -376,11 +384,11 @@ def run(step_box: dict) -> int:
                         ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
                         if (
                             ml_gate.cfg.mode == "active"
-                            and ml_route["decision"] == "pass"
+                            and ml_route["decision"] == "send_now"
                             and not ai_criteria
                         ):
-                            matched, reason, used_ai, ai_verdict = True, "ml_pass", False, None
-                            counters["ml_passed"] += 1
+                            matched, reason, used_ai, ai_verdict = True, "ml_send_now", False, None
+                            counters["ml_sent"] += 1
                         else:
                             matched, reason, used_ai, ai_verdict = matches_watchlist_row_detailed(
                                 title=title,
@@ -412,6 +420,24 @@ def run(step_box: dict) -> int:
                                 },
                                 sheets_state=state,
                             )
+                        elif matched and non_ai_sample_rate > 0 and random.random() < non_ai_sample_rate:
+                            ml_gate.log_event(
+                                {
+                                    "item_id": item_id,
+                                    "matched_row": idx,
+                                    "channel": "auction",
+                                    "title": title,
+                                    "price": cur_bid,
+                                    "max_buy": max_buy,
+                                    "ml_p_good": ml_route["p_good"],
+                                    "ml_decision": ml_route["decision"],
+                                    "ai_verdict": None,
+                                    "label": 1,
+                                    "source": "regex_sample",
+                                    "weight": 0.35,
+                                },
+                                sheets_state=state,
+                            )
 
                         if not matched:
                             exp_iso = seen_expiry_for(end_dt, now)
@@ -439,6 +465,7 @@ def run(step_box: dict) -> int:
                                 "item_url": str(item.get("itemWebUrl") or ""),
                                 "image_url": str(image_url or ""),
                                 "alert_stage": 0,
+                                "ml_priority": ml_route["priority"],
                             }
                         )
                         counters["added"] += 1
@@ -525,8 +552,13 @@ def run(step_box: dict) -> int:
                                     "channel": "bin",
                                 }
                             )
-                            if ml_gate.cfg.mode == "active" and ml_route["decision"] == "drop":
-                                counters["ml_dropped"] += 1
+                            if (
+                                ml_gate.cfg.mode == "active"
+                                and ml_gate.cfg.hold_drops_in_active
+                                and ml_route["decision"] == "hold"
+                                and ml_route["reason"] == "hard_guardrail"
+                            ):
+                                counters["ml_held"] += 1
                                 ml_gate.log_event(
                                     {
                                         "item_id": item_id,
@@ -536,10 +568,10 @@ def run(step_box: dict) -> int:
                                         "price": price,
                                         "max_buy": max_buy,
                                         "ml_p_good": ml_route["p_good"],
-                                        "ml_decision": "drop",
+                                        "ml_decision": "hold",
                                         "ai_verdict": None,
                                         "label": 0,
-                                        "source": "ml_active_drop",
+                                        "source": "ml_active_hold",
                                         "weight": 0.25,
                                     },
                                     sheets_state=state,
@@ -549,11 +581,11 @@ def run(step_box: dict) -> int:
                             ai_seen_key = f"ai:{item_id}:{ai_tag}" if ai_tag else ""
                             if (
                                 ml_gate.cfg.mode == "active"
-                                and ml_route["decision"] == "pass"
+                                and ml_route["decision"] == "send_now"
                                 and not ai_criteria
                             ):
-                                matched, reason, used_ai, ai_verdict = True, "ml_pass", False, None
-                                counters["ml_passed"] += 1
+                                matched, reason, used_ai, ai_verdict = True, "ml_send_now", False, None
+                                counters["ml_sent"] += 1
                             else:
                                 matched, reason, used_ai, ai_verdict = matches_watchlist_row_detailed(
                                     title=title,
@@ -582,6 +614,24 @@ def run(step_box: dict) -> int:
                                         "label": 1 if ai_verdict else 0,
                                         "source": "gemini_teacher",
                                         "weight": 0.55,
+                                    },
+                                    sheets_state=state,
+                                )
+                            elif matched and non_ai_sample_rate > 0 and random.random() < non_ai_sample_rate:
+                                ml_gate.log_event(
+                                    {
+                                        "item_id": item_id,
+                                        "matched_row": idx,
+                                        "channel": "bin",
+                                        "title": title,
+                                        "price": price,
+                                        "max_buy": max_buy,
+                                        "ml_p_good": ml_route["p_good"],
+                                        "ml_decision": ml_route["decision"],
+                                        "ai_verdict": None,
+                                        "label": 1,
+                                        "source": "regex_sample",
+                                        "weight": 0.35,
                                     },
                                     sheets_state=state,
                                 )
@@ -688,7 +738,13 @@ def run(step_box: dict) -> int:
         cutoff_1 = now + timedelta(minutes=win1_min)
         cutoff_2 = now + timedelta(minutes=win2_min)
 
-        for item_id, entry in list(state.shortlist.items()):
+        shortlist_items = sorted(
+            state.shortlist.items(),
+            key=lambda kv: safe_float(kv[1].get("ml_priority"), 0.5),
+            reverse=True,
+        )
+
+        for item_id, entry in shortlist_items:
             try:
                 if item_id in state.seen:
                     state.remove_shortlist(item_id)
@@ -886,7 +942,7 @@ def run(step_box: dict) -> int:
         f"bin_low={counters['bin_too_cheap']} bin_nohit={counters['bin_no_hit']} | "
         f"ai calls={counters['ai_calls']} rej={counters['ai_rejected']} "
         f"err={counters['ai_errors']} cap={counters['ai_capped']} "
-        f"ml_drop={counters['ml_dropped']} ml_pass={counters['ml_passed']} | "
+        f"ml_hold={counters['ml_held']} ml_sent={counters['ml_sent']} | "
         f"tier_b chk={counters['b_checked']} skip_cap={counters['b_skipped_cap']} "
         f"rl={counters['b_rate_limited']} s1={counters['b_alerted_s1']} "
         f"s2={counters['b_alerted_s2']} over={counters['b_over_max']} | "
