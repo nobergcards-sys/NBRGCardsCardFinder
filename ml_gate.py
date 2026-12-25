@@ -135,8 +135,8 @@ class TierAGate:
                 "mode": mode,
             }
 
-        # Only hard-stop over-budget prices and true reprints/proxies.
-        if (max_buy > 0 and price > max_buy) or REPRINT_RE.search(title):
+        # Hard-stop only true reprints/proxies; score over-cap cards normally.
+        if REPRINT_RE.search(title):
             return {
                 "decision": "hold",
                 "p_good": 0.0,
@@ -149,7 +149,9 @@ class TierAGate:
         upside_bonus = max(0.0, (max_buy - price) / max(max_buy, 1.0)) * 0.15
         priority = round(min(1.0, p_good + upside_bonus), 4)
 
-        if price >= self.cfg.ai_min_price:
+        if max_buy > 0 and price > max_buy:
+            decision, reason = "ai_review", "ml_over_cap_review"
+        elif price >= self.cfg.ai_min_price:
             decision, reason = "ai_review", "ml_high_cap_review"
         elif p_good >= self.cfg.high_thresh:
             decision, reason = "send_now", "ml_send_high_conf"
@@ -247,6 +249,7 @@ def main() -> None:
     parser.add_argument("--log", default="/tmp/ml_feedback.jsonl")
     parser.add_argument("--out", default="models/tier_a_gate.json")
     parser.add_argument("--half-life-days", type=float, default=45.0)
+    parser.add_argument("--print-errors", action="store_true", help="Print validation misses")
     args = parser.parse_args()
 
     records = _load_labeled_records(args.log, args.half_life_days)
@@ -263,16 +266,28 @@ def main() -> None:
 
     correct = 0
     fn_high_cap = 0
+    errors: List[str] = []
     for _, r, y, _ in val_recs:
         p = model.predict_proba(extract_features(r))
         pred = 1 if p >= 0.5 else 0
         if pred == y:
             correct += 1
+        else:
+            kind = "FP" if pred == 1 else "FN"
+            errors.append(
+                f"{kind} y={y} p={p:.3f} row={r.get('matched_row')} "
+                f"${r.get('price')}/{r.get('max_buy')} src={r.get('source')} | {r.get('title')}"
+            )
         if y == 1 and float(r.get("price") or 0.0) >= cfg.ai_min_price and p <= cfg.low_thresh:
             fn_high_cap += 1
 
     acc = correct / max(len(val_recs), 1)
     print(f"val_n={len(val_recs)} val_acc={acc:.3f} high_cap_fn={fn_high_cap}")
+
+    if args.print_errors and errors:
+        print(f"\n--- Validation Misses ({len(errors)}) ---")
+        for line in errors:
+            print(line)
 
     if args.command == "train":
         model.save(args.out)
