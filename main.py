@@ -166,7 +166,7 @@ def run(step_box: dict) -> int:
     gemini_key = os.environ.get("GEMINI_API_KEY", "")
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-    max_gemini = env_int("MAX_GEMINI_CALLS_PER_RUN", 15)
+    max_gemini = env_int("MAX_GEMINI_CALLS_PER_RUN", 25)
     tier_a_interval = env_int("TIER_A_INTERVAL_MINUTES", 45)
     discovery_window = env_int("DISCOVERY_WINDOW_MINUTES", 90)
     auction_min_price = env_float("AUCTION_MIN_PRICE", 2.0)
