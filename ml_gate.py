@@ -15,7 +15,6 @@ LOT_RE = re.compile(
 AUTO_RE = re.compile(r"\b(?:auto|autograph|au|on-card)\b", re.IGNORECASE)
 SLAB_RE = re.compile(r"\b(?:psa|bgs|cgc|sgc|tag|ace)\s*\d*\b", re.IGNORECASE)
 NON_HOLO_RE = re.compile(r"\bnon-?\s*holo\b", re.IGNORECASE)
-FOREIGN_RE = re.compile(r"\b(?:jp|japan|japanese|korean|chinese)\b", re.IGNORECASE)
 REPRINT_RE = re.compile(
     r"\b(?:reprint|replica|proxy|custom|facsimile|digital|break)\b",
     re.IGNORECASE,
@@ -28,6 +27,7 @@ class GateConfig:
     low_thresh: float = 0.18
     high_thresh: float = 0.85
     ai_min_price: float = 18.0
+    hold_drops_in_active: bool = False
     model_path: str = "models/tier_a_gate.json"
     feedback_log_path: str = "/tmp/ml_feedback.jsonl"
     lr: float = 0.08
@@ -56,7 +56,6 @@ def extract_features(row: Dict) -> Dict[str, float]:
         "is_mid_num": 1.0 if (99 < min_serial <= 499) else 0.0,
         "has_lot_signal": 1.0 if LOT_RE.search(title) else 0.0,
         "has_non_holo": 1.0 if NON_HOLO_RE.search(title) else 0.0,
-        "has_foreign": 1.0 if FOREIGN_RE.search(title) else 0.0,
         "has_reprint": 1.0 if REPRINT_RE.search(title) else 0.0,
         f"row:{matched_row}": 1.0,
     }
@@ -126,39 +125,80 @@ class TierAGate:
         title = row.get("title") or ""
 
         if mode == "off" or self.model is None:
-            return {"decision": "pass", "p_good": None, "reason": "ml_off", "mode": mode}
+            return {
+                "decision": "send_now",
+                "p_good": None,
+                "priority": 0.5,
+                "reason": "ml_off",
+                "mode": mode,
+            }
 
-        if price > max_buy or LOT_RE.search(title) or REPRINT_RE.search(title):
-            return {"decision": "drop", "p_good": 0.0, "reason": "hard_guardrail", "mode": mode}
+        # Only hard-stop over-budget prices and true reprints/proxies.
+        if (max_buy > 0 and price > max_buy) or REPRINT_RE.search(title):
+            return {
+                "decision": "hold",
+                "p_good": 0.0,
+                "priority": 0.0,
+                "reason": "hard_guardrail",
+                "mode": mode,
+            }
 
         p_good = self.model.predict_proba(extract_features(row))
-        if p_good <= self.cfg.low_thresh and price < self.cfg.ai_min_price:
-            decision, reason = "drop", "ml_confident_drop"
+        upside_bonus = max(0.0, (max_buy - price) / max(max_buy, 1.0)) * 0.15
+        priority = round(min(1.0, p_good + upside_bonus), 4)
+
+        if price >= self.cfg.ai_min_price:
+            decision, reason = "ai_review", "ml_high_cap_review"
         elif p_good >= self.cfg.high_thresh:
-            decision, reason = "pass", "ml_confident_pass"
+            decision, reason = "send_now", "ml_send_high_conf"
+        elif p_good <= self.cfg.low_thresh:
+            decision, reason = "hold", "ml_hold_low_conf"
         else:
-            decision, reason = "ai_review", "ml_uncertain"
+            decision, reason = "ai_review", "ml_tie_breaker"
 
         return {
             "decision": decision,
             "p_good": round(p_good, 4),
+            "priority": priority,
             "reason": reason,
             "mode": mode,
         }
 
-    def log_event(self, payload: Dict) -> None:
+    def build_feedback_row(self, record: Dict, ts_iso: Optional[str] = None) -> List:
+        ts = ts_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [
+            ts,
+            str(record.get("item_id", "")),
+            str(record.get("matched_row", "")),
+            str(record.get("channel", "")),
+            str(record.get("title", "")),
+            record.get("price", ""),
+            record.get("max_buy", ""),
+            "" if record.get("ml_p_good") is None else record.get("ml_p_good"),
+            str(record.get("ml_decision", "")),
+            "" if record.get("ai_verdict") is None else str(record.get("ai_verdict")),
+            "" if record.get("label") is None else int(record.get("label")),
+            str(record.get("source", "")),
+            record.get("weight", ""),
+        ]
+
+    def log_event(self, payload: Dict, sheets_state=None) -> None:
+        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        record = {"ts": ts_iso, **payload}
+
         path = self.cfg.feedback_log_path
-        if not path:
-            return
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **payload}
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record) + "\n")
-        except Exception as exc:
-            print(f"WARN ml_feedback_log: {type(exc).__name__}")
+        if path:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record) + "\n")
+            except Exception as exc:
+                print(f"WARN ml_feedback_log: {type(exc).__name__}")
+
+        if sheets_state is not None and hasattr(sheets_state, "buffer_ml_feedback"):
+            sheets_state.buffer_ml_feedback(self.build_feedback_row(record, ts_iso=ts_iso))
 
 
 def _load_labeled_records(path: str, half_life_days: float = 45.0) -> List[Tuple[datetime, Dict, int, float]]:
@@ -187,7 +227,7 @@ def _load_labeled_records(path: str, half_life_days: float = 45.0) -> List[Tuple
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train/evaluate Tier A ML gate.")
+    parser = argparse.ArgumentParser(description="Train/evaluate Tier A ML dispatch gate.")
     parser.add_argument("command", choices=["train", "eval"])
     parser.add_argument("--log", default="/tmp/ml_feedback.jsonl")
     parser.add_argument("--out", default="models/tier_a_gate.json")
