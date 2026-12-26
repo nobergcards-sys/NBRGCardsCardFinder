@@ -49,9 +49,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: "gemini-3.5-flash-lite"
           MAX_GEMINI_CALLS_PER_RUN: "25"
-          TIER_A_INTERVAL_MINUTES: "80"
+          TIER_A_INTERVAL_MINUTES: "60"
           DISCOVERY_WINDOW_MINUTES: "90"
-          BIN_INTERVAL_MINUTES: "60"
+          BIN_INTERVAL_MINUTES: "45"
           BIN_ACTIVE_HOURS_ET: "7-1"
           DAILY_CALL_BUDGET: "4500"
           DAILY_CALL_LIMIT: "4950"
