@@ -297,7 +297,7 @@ def run(step_box: dict) -> int:
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     max_gemini = env_int("MAX_GEMINI_CALLS_PER_RUN", 25)
-    tier_a_interval = env_int("TIER_A_INTERVAL_MINUTES", 80)
+    tier_a_interval = env_int("TIER_A_INTERVAL_MINUTES", 60)
     discovery_window = env_int("DISCOVERY_WINDOW_MINUTES", 90)
     auction_min_price = env_float("AUCTION_MIN_PRICE", 2.0)
     win1_min = env_int("ALERT_WINDOW_1_MINUTES", 30)
@@ -312,7 +312,7 @@ def run(step_box: dict) -> int:
     enable_bin = env_bool("ENABLE_BIN", True)
     bin_limit_per_row = env_int("BIN_LIMIT_PER_ROW", 25)
     bin_max_rows_per_run = env_int("BIN_MAX_ROWS_PER_RUN", 100)
-    bin_interval = env_int("BIN_INTERVAL_MINUTES", 60)
+    bin_interval = env_int("BIN_INTERVAL_MINUTES", 45)
     bin_hours = os.environ.get("BIN_ACTIVE_HOURS_ET", "7-1")
     bin_seen_days = env_int("BIN_SEEN_DAYS", 30)
     call_budget = env_int("DAILY_CALL_BUDGET", 4500)
