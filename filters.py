@@ -169,13 +169,13 @@ def matches_watchlist_row_with_reason(
 
     criteria = (ai_criteria or "").strip()
 
-    if compiled_regex is not None:
-        if compiled_regex.search(title):
-            return True, "regex", False, None, ""
-    elif not criteria:
+    # required_regex must match; ai_criteria (if any) then has to agree.
+    if compiled_regex is not None and not compiled_regex.search(title):
+        return False, "regex_miss", False, None, ""
+    if not criteria:
         return True, "regex", False, None, ""
 
-    if criteria and gemini_api_key:
+    if gemini_api_key:
         if skip_gemini_cached:
             return False, "ai_cached", False, None, ""
         if not allow_gemini:
@@ -187,7 +187,8 @@ def matches_watchlist_row_with_reason(
             return False, "ai_rejected", True, False, reason
         return False, "ai_error", True, None, ""
 
-    return False, "regex_miss", False, None, ""
+    # No Gemini key: a regex hit still passes, but is labelled as unchecked.
+    return compiled_regex is not None, "ai_unchecked", False, None, ""
 
 
 def matches_watchlist_row_detailed(
