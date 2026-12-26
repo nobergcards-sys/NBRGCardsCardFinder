@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -64,7 +65,9 @@ def extract_features(row: Dict) -> Dict[str, float]:
 
     tokens = set(re.findall(r"[a-z0-9]+", title.lower()))
     for tok in tokens:
-        bucket = hash(f"w:{tok}") % 256
+        # hash() is randomized per process; training and live runs must agree
+        bucket = hashlib.blake2b(f"w:{tok}".encode("utf-8"), digest_size=4).digest()
+        bucket = int.from_bytes(bucket, "big") % 256
         key = f"h:{bucket}"
         feats[key] = feats.get(key, 0.0) + 0.25
     return feats
