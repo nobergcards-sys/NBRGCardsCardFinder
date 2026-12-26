@@ -54,24 +54,39 @@ def send_deal_alert(
     bid_count: int,
     stage: int,
     flag: str = "",
+    deal: dict | None = None,
 ) -> None:
     unix_ts = int(end_dt.timestamp())
     ship_label = f"${shipping:.2f} (est.)" if is_est_ship else f"${shipping:.2f}"
     margin = max_buy - total
     prefix = "🔥 [FINAL CHECK] " if stage == 2 else ""
 
+    price_label = "Price" if stage == 0 else "Next Bid"
+    price_text = f"${next_bid:.2f}" if stage == 0 else f"${next_bid:.2f} ({bid_count} bids)"
+    if deal:
+        prefix += f"+${deal['profit']:.2f} | "
+
     embed: dict = {
         "title": f"{prefix}{title}"[:256],
         "color": 0xE67E22 if flag else (0xE74C3C if stage == 2 else 0x2ECC71),
         "fields": [
-            {"name": "Next Bid", "value": f"${next_bid:.2f} ({bid_count} bids)", "inline": True},
+            {"name": price_label, "value": price_text, "inline": True},
             {"name": "Shipping", "value": ship_label, "inline": True},
             {"name": "Est. Tax", "value": f"${tax:.2f}", "inline": True},
             {"name": "Landed Total", "value": f"**${total:.2f}**", "inline": True},
             {"name": "Max Buy", "value": f"${max_buy:.2f} (+${margin:.2f} room)", "inline": True},
-            {"name": "Ends", "value": f"<t:{unix_ts}:R>", "inline": True},
+            {"name": "Ends", "value": "Buy It Now" if stage == 0 else f"<t:{unix_ts}:R>", "inline": True},
         ],
     }
+    if deal:
+        embed["fields"] += [
+            {"name": "Resale Value", "value": f"${deal['value']:.2f} ({deal['source']})", "inline": True},
+            {"name": "Est. Profit", "value": f"**${deal['profit']:.2f}** ({deal['roi']:.0%} ROI)", "inline": True},
+        ]
+        if deal.get("ask_count"):
+            embed["fields"].append(
+                {"name": "Median Asking", "value": f"${deal['ask']:.2f} ({deal['ask_count']} listings)", "inline": True}
+            )
     if item_url:
         embed["url"] = item_url
     if flag:
