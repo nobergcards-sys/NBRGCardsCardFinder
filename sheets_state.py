@@ -37,6 +37,8 @@ HEADERS = {
         "tax_rate",
         "ai_criteria",
         "category_id",
+        "market_value",
+        "bin_every_min",
     ],
     "Excludes": ["keyword"],
     "Shortlist": [
@@ -49,6 +51,9 @@ HEADERS = {
         "item_url",
         "image_url",
         "alert_stage",
+        "market_value",
+        "value_source",
+        "ml_priority",
     ],
     "Seen_Items": ["item_id", "status", "expires_at"],
     "Dry_Run": [
@@ -79,8 +84,11 @@ HEADERS = {
         "label",
         "source",
         "weight",
+        "manual_override",
+        "reason",
     ],
     "Meta": ["key", "value"],
+    "Market": ["row_key", "median_ask", "count", "checked_at"],
 }
 
 
@@ -177,6 +185,8 @@ class SheetsState:
         self.shortlist: dict[str, dict] = {}
         self.seen: dict[str, dict] = {}
         self.meta: dict[str, str] = {}
+        self.market: dict[str, dict] = {}
+        self.dirty_market = False
         self.dry_run_buffer: list[list] = []
         self.ml_feedback_buffer: list[list] = []
 
@@ -234,6 +244,21 @@ class SheetsState:
             k = row.get("key", "").strip()
             if k:
                 self.meta[k] = row.get("value", "")
+
+        raw_market, market_len = _read_rows(self.tabs["Market"])
+        self._prev_row_counts["Market"] = max(market_len, 1)
+        for _, row in raw_market:
+            if row.get("row_key", "").strip():
+                self.market[row["row_key"].strip()] = dict(row)
+
+    def set_market(self, key: str, median_ask: float, count: int, checked_at: str) -> None:
+        self.market[key] = {
+            "row_key": key,
+            "median_ask": median_ask,
+            "count": count,
+            "checked_at": checked_at,
+        }
+        self.dirty_market = True
 
     def add_shortlist(self, entry: dict) -> None:
         entry.setdefault("alert_stage", 0)
@@ -325,6 +350,14 @@ class SheetsState:
                 rows = [[k, v] for k, v in sorted(self.meta.items())]
                 self._safe_write_tab("Meta", rows)
                 self.dirty_meta = False
+            except Exception as exc:
+                first_err = first_err or exc
+
+        if self.dirty_market:
+            try:
+                rows = [[e.get(c, "") for c in HEADERS["Market"]] for e in self.market.values()]
+                self._safe_write_tab("Market", rows)
+                self.dirty_market = False
             except Exception as exc:
                 first_err = first_err or exc
 
