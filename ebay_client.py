@@ -156,6 +156,7 @@ class EbayClient:
         self.session = requests.Session()
         self._access_token: str = ""
         self._token_expires_at: float = 0.0
+        self.calls = 0  # Browse API calls made this run (daily quota tracking)
 
     def _get_token(self) -> str:
         now = time.monotonic()
@@ -208,6 +209,8 @@ class EbayClient:
         timeout: int = 15,
         max_backoff: float = 5.0,
     ) -> requests.Response:
+        if "/buy/browse/" in url:
+            self.calls += 1
         return _request_with_retry(
             method,
             url,
@@ -238,6 +241,7 @@ class EbayClient:
         ]
         if min_price and min_price > 0:
             filters.append(f"price:[{min_price:.2f}..]")
+            filters.append("priceCurrency:USD")
 
         params = {
             "q": query,
@@ -272,6 +276,8 @@ class EbayClient:
             filters.append(f"price:[{min_price:.2f}..]")
         elif max_price > 0:
             filters.append(f"price:[..{max_price:.2f}]")
+        if min_price > 0 or max_price > 0:
+            filters.append("priceCurrency:USD")  # required or eBay ignores the price filter
 
         params = {
             "q": query,
